@@ -1,0 +1,8 @@
+{
+  "tag": "v4.5.0",
+  "commit": "ac2690cd7be4f47e4a255f5e2e78d904d436b068",
+  "patches": [
+    "patches/omarchy/preserve-masked-user-units.patch",
+    "patches/omarchy/test-masked-user-units.patch"
+  ]
+}

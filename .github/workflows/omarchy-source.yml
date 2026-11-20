@@ -1,0 +1,36 @@
+name: Omarchy source compatibility
+
+on:
+  pull_request:
+    paths:
+      - upstream/omarchy.json
+      - patches/omarchy/**
+      - tools/omarchy.py
+      - .github/workflows/omarchy-source.yml
+  schedule:
+    - cron: '17 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  first-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the pinned source for a pull request or the latest release for a periodic check
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            python3 tools/omarchy.py status | tee -a "$GITHUB_STEP_SUMMARY"
+            args+=(--latest)
+          fi
+          python3 tools/omarchy.py prepare "$RUNNER_TEMP/omarchy" --first-run-only "${args[@]}"
+          git -C "$RUNNER_TEMP/omarchy" show -s --format='Tested upstream commit %H' HEAD >> "$GITHUB_STEP_SUMMARY"
+      - name: Exercise first-run service handling
+        run: bash "$RUNNER_TEMP/omarchy/test/shell.d/first-run-test.sh"
