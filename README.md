@@ -25,6 +25,7 @@ The first command after cloning reports the pinned and latest stable Omarchy rel
 | Native boot | One M6 Mac mini boots Linux from its internal SSD. Ethernet, SSH, a desktop, keyboard, and mouse have worked on this machine. |
 | CPU | All twelve cores completed individual and concurrent test workloads. |
 | GPU | Native Mesa passed offscreen rendering and integer compute checks. Hyprland also ran interactively with GPU composition in one session. GPU desktop startup after reboot still needs qualification. |
+| Neural Engine | Both M6 Neural Engine cores (`ane0` and `ane1`) execute Linux-owned firmware unprivileged via `/dev/ane0` and `/dev/ane1`, achieving `285.7 µs` median kernel latency (**12.1×** hot-path + PMC speedup), **4,429 steady-state calls/s** concurrent dual-engine throughput, simultaneous multi-program switching, and automatic reboot persistence alongside the desktop. See [M6 Dual-ANE Bring-Up & Optimization](docs/m6-dual-ane.md). |
 | Agents and voice | The intended interface is voice and text over the same persistent job. The public release currently contains the OS integration tools. |
 
 See [M6 hardware results](docs/hardware-status.md) for what was measured. See [Development and updates](docs/development.md) to try a new Omarchy release, contribute a patch, or work on a Tarski feature.
