@@ -22,9 +22,9 @@ The first command after cloning reports the pinned and latest stable Omarchy rel
 
 | Area | Current result |
 | --- | --- |
-| Native boot | One M6 Mac mini boots Linux from its internal SSD. Ethernet, SSH, a desktop, keyboard, and mouse have worked on this machine. |
-| CPU | All twelve cores completed individual and concurrent test workloads. |
-| GPU | Native Mesa passed offscreen rendering and integer compute checks. Hyprland also ran interactively with GPU composition in one session. GPU desktop startup after reboot still needs qualification. |
+| Native boot | One M6 Mac mini boots Linux (`7.3.0-tarski-infer-r1`) autonomously from its internal SSD across unattended cold reboots, bringing up Ethernet, SSH, desktop, dual ANE, thermal watchdog, and CPU scaling automatically. |
+| CPU & memory | All twelve tri-tier cores (`2P + 4M + 6E`) run with `schedutil` (`4.788 GHz` P/M, `2.940 GHz` E), `apple,t8152-pmc` + `apple,t8152-clpc` (`DCS=7/SOC=4`), and an active `fan1_target` thermal watchdog. KleidiAI `SME2` `llama.cpp` inference reaches **`52.23 tok/s`** decode / **`235.57 tok/s`** prefill on `Qwen2.5-3B Q4_K_M` and **`22.89 tok/s`** decode on `Qwen2.5-7B Q4_K_M` with zero throttling across a 5-minute sustained run. See [M6 Inference Optimization](docs/m6-inference-optimization.md). |
+| GPU | Native Mesa Borealis runs a persistent `1920×1080` GPU-composed Hyprland desktop across cold reboots, reaches **`119.20 GB/s`** raw Vulkan DRAM bandwidth (`vk_bw`, `bad=0`), and achieves **`371.82 tok/s`** (`3B`) / **`176.43 tok/s`** (`7B`) Vulkan prompt prefill in `llama.cpp` with kernel `g18_app_fastpath=1`. See [M6 Inference Optimization](docs/m6-inference-optimization.md). |
 | Neural Engine | Both M6 Neural Engine cores (`ane0` and `ane1`) execute Linux-owned firmware unprivileged via `/dev/ane0` and `/dev/ane1`, achieving `285.7 µs` median kernel latency (**12.1×** hot-path + PMC speedup), **4,429 steady-state calls/s** concurrent dual-engine throughput, simultaneous multi-program switching, and automatic reboot persistence alongside the desktop. See [M6 Dual-ANE Bring-Up & Optimization](docs/m6-dual-ane.md). |
 | Agents and voice | The intended interface is voice and text over the same persistent job. The public release currently contains the OS integration tools. |
 
