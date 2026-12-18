@@ -262,3 +262,32 @@ All five compute engines across both M6 minis exercised simultaneously (`Node 1 
 | **ALL 5 ENGINES** (`LLM + Dual-ANE + G18G Vulkan`) | **`15.41 tok/s`** (`4.11`/u) | **`3,777 calls/s`** (`85%` peak, `126.3k` calls) | **`111.1 GB/s`** (`175` runs, `bad=0`) | **`69.3 °C`** |
 
 *Zero crashes, zero Vulkan errors (`bad=0`), zero ANE mismatches (`exact_all=True`), and `< 71 °C` across all runs.*
+
+---
+
+## 8. Dual-GPU Pure Linux ↔ Linux (`7.3.0-1-77-ARCH` + `Mesa 27.0.0-devel`, `rxe0` RoCEv2 RDMA)
+
+Both Apple M6 Mac minis running matched Dec 18, 2026 **`7.3.0-1-77-ARCH` + `Mesa 27.0.0-devel` (`git-bf3dbbe67b`, `NV_coopmat2`, `bf16`, `fp16: dot2`, `-fa 1`)** over 40 Gbps USB4 (`MTU 9000` → `rxe0` RoCEv2 `MTU 4096`), with live runtime VRAM scaling `/sys/devices/platform/soc/580000000.gpu/gpu_mem_limit_pct=80..85` (**`11.6–12.4 GiB` Vulkan VRAM per node = `23.3+ GiB` combined**) and our `ggml-rpc` Vulkan async P2P AllReduce tensor-lifetime (`state.ar_ctx`) + `TARSKI_RPC_UMA_CPU_ADD=1` fixes:
+
+### 8.1 Single-Stream & Dual-GPU `Vulkan0 || Vulkan0` Benchmarks
+
+| Model | Size | Topology / Mode | `pp512` (tok/s) | `tg128` (tok/s) | Highlights |
+| --- | ---: | --- | ---: | ---: | --- |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | Solo Node 1 Linux `Vulkan0` (`-fa 1`) | `343.52 ± 0.14` | **`28.34 ± 0.03`** | **`8.8×` faster** than Nov 26 Linux Vulkan (`3.22`), **`96.6%` of macOS Metal4 (`29.34`)** |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **Dual-GPU `Vulkan0 \|\| Vulkan0` P2P `-sm tensor` (`rxe0`)** | **`534.51 ± 1.04`** | `17.66 ± 0.57` | **`1.56×` superlinear Dual-GPU prefill**; `+22.8%` tg via `TARSKI_RPC_UMA_CPU_ADD=1` (vs `14.38`); verified coherent (`391`, `Paris`) |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | Dual-GPU `Vulkan0 + Vulkan0` `-sm layer` (`rxe0`) | `336.71 ± 0.58` | `27.36 ± 0.01` | `96.5%` of solo GPU across 2 nodes |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **Dual-GPU `Vulkan0 + Vulkan0` `-sm layer` (`rxe0`, 100% VRAM)** | **`482.13 ± 9.61`** | `10.32 ± 0.02` | **All-time prefill record (`1.89×` vs Linux+macOS Metal4 `255.09`, `3.51×` vs Pure Linux `CPU \|\| CPU` `137.26`)** |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | Dual-GPU `Vulkan0 \|\| Vulkan0` P2P `-sm tensor` (`rxe0`, 100% VRAM) | **`387.50 ± 9.62`** | `5.96 ± 0.01` | `2.43×` faster `-sm tensor` prefill than Linux+macOS Metal4 (`159.57`) |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | Dual-GPU `Vulkan0 \|\| Vulkan0` P2P `-sm tensor` (`rxe0`, 100% VRAM) | **`53.49 ± 2.37`** | `3.25 ± 0.01` | First-ever 100% Dual-GPU Linux Vulkan MoE TP (beats Linux+macOS Metal4 `-sm tensor` `51.50`) |
+
+### 8.2 All-Time Continuous-Batching Serving Record (`Gemma 4 26B-A4B-it`, Dual-GPU `Vulkan0 + Vulkan0`, `-sm layer`, `-fa on`, `128` tok/req)
+
+| Concurrency | Total Tokens | Wall Time | Aggregate Throughput | Per-User Decode | vs Previous Records |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| `conc = 1` | `128` | `13.47 s` | `9.50 tok/s` | `9.93 tok/s` | Verified coherent (`chat/completions`) |
+| `conc = 4` | `512` | `15.27 s` | `33.54 tok/s` | `9.09 tok/s` | Amortizes Borealis `~80 µs` MoE op floor |
+| `conc = 8` | `1,024` | `18.17 s` | **`56.35 tok/s`** | `7.44 tok/s` | `+26.8%` vs Pure Linux `CPU \|\| CPU` (`44.45`) |
+| `conc = 16` | `2,048` | `22.20 s` | **`92.23 tok/s`** | `6.38 tok/s` | **`+61.7%` vs Linux+macOS Metal4 record (`57.03`)** |
+| **`conc = 24`** | **`3,072`** | **`20.79 s`** | **`147.74 tok/s`** | **`6.94 tok/s`** | **All-time two-node M6 record (`2.59×` vs Metal4 `57.03`, `3.32×` vs Linux `CPU \|\| CPU` `44.45`)!** |
+
+*All runs verified coherent with zero errors, `< 64 °C` peak (`SMC TVDP`), and Btrfs device error counters `[0, 0, 0, 0, 0]` on both nodes.*

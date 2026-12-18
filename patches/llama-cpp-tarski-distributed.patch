@@ -1,7 +1,7 @@
-diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index 19e2bcb..1d9dc8e 100644
---- a/ggml/src/ggml-rpc/ggml-rpc.cpp
-+++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+diff --git i/ggml/src/ggml-rpc/ggml-rpc.cpp w/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 19e2bcb..63bb633 100644
+--- i/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ w/ggml/src/ggml-rpc/ggml-rpc.cpp
 @@ -4,6 +4,7 @@
  #include "ggml-cpp.h"
  #include "transport.h"
@@ -69,7 +69,15 @@ index 19e2bcb..1d9dc8e 100644
      if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
          return false;
      }
-@@ -2446,7 +2491,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+@@ -1666,6 +1711,7 @@ private:
+         ggml_backend_t          pairwise_backend = nullptr;
+         ggml_backend_buffer_ptr scratch;
+         size_t                  scratch_size = 0;
++        ggml_context_ptr        ar_ctx;
+         std::vector<uint8_t>    send_buf;
+         std::vector<uint8_t>    recv_buf;
+ 
+@@ -2446,7 +2492,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
      }
  
      // No backend communicator, so fall back to the pairwise exchange, which only covers two ranks.
@@ -78,20 +86,50 @@ index 19e2bcb..1d9dc8e 100644
          LOG_ERROR("[%s] world size %u requires a backend communicator\n", __func__, request.world);
          state.peers.clear();
          return true;
-@@ -2493,6 +2538,7 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+@@ -2488,32 +2534,47 @@ bool rpc_server::comm_bootstrap_exchange(void * user_data, const void * send_buf
+ // Used when the backend provides no communicator. comm_ctx_v is the comm_state.
+ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors) {
+     comm_state & state = *(comm_state *) comm_ctx_v;
+-    ggml_tensor * t_dst = tensors[0];
++    ggml_tensor * t_in = tensors[0];
+     ggml_backend_t backend = state.pairwise_backend;
  
-     const size_t  nbytes = ggml_nbytes(t_dst);
-     const int64_t ne     = ggml_nelements(t_dst);
-+    const bool    is_host = ggml_backend_buffer_is_host(t_dst->buffer);
+-    const size_t  nbytes = ggml_nbytes(t_dst);
+-    const int64_t ne     = ggml_nelements(t_dst);
++    const size_t  nbytes = ggml_nbytes(t_in);
++    const int64_t ne     = ggml_nelements(t_in);
++    const bool    is_host = ggml_backend_buffer_is_host(t_in->buffer);
  
-     size_t ctx_size = 16*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(8, false);
+-    size_t ctx_size = 16*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(8, false);
++    // Synchronize BEFORE recycling state.ar_ctx / state.scratch so backends that track
++    // unsynced tensor pointers across async graph submits (e.g. Vulkan) never see freed metadata.
++    ggml_backend_synchronize(backend);
++
++    size_t ctx_size = 20*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(8, false);
      struct ggml_init_params params = {
-@@ -2504,16 +2550,16 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
-     GGML_ASSERT(ctx_ptr != nullptr);
-     ggml_context * ctx = ctx_ptr.get();
+         /*.mem_size   =*/ ctx_size,
+         /*.mem_buffer =*/ NULL,
+         /*.no_alloc   =*/ true,
+     };
+-    ggml_context_ptr ctx_ptr { ggml_init(params) };
+-    GGML_ASSERT(ctx_ptr != nullptr);
+-    ggml_context * ctx = ctx_ptr.get();
++    state.ar_ctx.reset(ggml_init(params));
++    GGML_ASSERT(state.ar_ctx != nullptr);
++    ggml_context * ctx = state.ar_ctx.get();
  
 -    // reduce large partials in bf16 to halve the wire bytes; small (decode-sized) ones
 -    // stay f32 since the extra casts and sync cost more than the bytes saved
++    // Clone t_dst metadata into state.ar_ctx so it outlives request_ctx() across async GPU reduce
++    ggml_tensor * t_dst = ggml_new_tensor_4d(ctx, t_in->type, t_in->ne[0], t_in->ne[1], t_in->ne[2], t_in->ne[3]);
++    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++        t_dst->nb[d] = t_in->nb[d];
++    }
++    t_dst->buffer    = t_in->buffer;
++    t_dst->data      = t_in->data;
++    t_dst->view_offs = t_in->view_offs;
++    t_dst->flags     = t_in->flags;
++
 +    // Large prefill partials use bf16 wire compression; small decode partials stay f32
 +    // so GPU ranks keep async GGML_OP_ADD with zero extra sync/cast overhead.
      const bool   wire_bf16  = t_dst->type == GGML_TYPE_F32 && ne >= 32768;
@@ -107,13 +145,13 @@ index 19e2bcb..1d9dc8e 100644
      state.send_buf.resize(wire_bytes);
      state.recv_buf.resize(wire_bytes);
  
-@@ -2542,59 +2588,153 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+@@ -2542,59 +2603,163 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
          GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
      };
  
 -    // wait for the pending subgraph that produced this partial
-     ggml_backend_synchronize(backend);
- 
+-    ggml_backend_synchronize(backend);
+-
      ggml_tensor * t_wire_send = nullptr;
      ggml_tensor * t_wire_recv = nullptr;
 +    const void * send_ptr = state.send_buf.data();
@@ -184,6 +222,18 @@ index 19e2bcb..1d9dc8e 100644
 +                    dst_f[i] += src_f[i];
 +                }
 +            }
++            return true;
++        }
++
++        // Zero-DRM-kick UMA CPU reduce for small decode partials on Vulkan UMA (eHostVisible memcpy)
++        static const bool uma_cpu_add = std::getenv("TARSKI_RPC_UMA_CPU_ADD") != nullptr;
++        if (uma_cpu_add && !wire_bf16 && t_dst->type == GGML_TYPE_F32 && wire_bytes <= 65536) {
++            float * __restrict dst_f = (float *) state.send_buf.data();
++            const float * __restrict src_f = (const float *) state.recv_buf.data();
++            for (int64_t i = 0; i < ne; ++i) {
++                dst_f[i] += src_f[i];
++            }
++            ggml_backend_tensor_set(t_dst, dst_f, 0, nbytes);
 +            return true;
 +        }
 +
@@ -299,7 +349,7 @@ index 19e2bcb..1d9dc8e 100644
  bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
      if (request.device >= backends.size()) {
          return false;
-@@ -2729,6 +2869,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+@@ -2729,6 +2894,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
  
      // Activate transport upgrade using client's caps
      sock->update_caps(req.conn_caps);
@@ -307,10 +357,10 @@ index 19e2bcb..1d9dc8e 100644
      LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
      std::vector<uint8_t> input;
      while (true) {
-diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+diff --git i/ggml/src/ggml-rpc/transport.cpp w/ggml/src/ggml-rpc/transport.cpp
 index 1fb1748..33d4fed 100644
---- a/ggml/src/ggml-rpc/transport.cpp
-+++ b/ggml/src/ggml-rpc/transport.cpp
+--- i/ggml/src/ggml-rpc/transport.cpp
++++ w/ggml/src/ggml-rpc/transport.cpp
 @@ -995,6 +995,12 @@ static bool set_no_delay(sockfd_t sockfd) {
      int flag = 1;
      // set TCP_NODELAY to disable Nagle's algorithm
@@ -324,10 +374,10 @@ index 1fb1748..33d4fed 100644
      return ret == 0;
  }
  
-diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+diff --git i/src/llama-arch.cpp w/src/llama-arch.cpp
 index 25165d4..143a636 100644
---- a/src/llama-arch.cpp
-+++ b/src/llama-arch.cpp
+--- i/src/llama-arch.cpp
++++ w/src/llama-arch.cpp
 @@ -1021,7 +1021,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
      {LLM_TENSOR_DENSE_3_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
      {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
@@ -375,10 +425,10 @@ index 25165d4..143a636 100644
          case LLM_ARCH_OLMO2:
          case LLM_ARCH_OLMOE:
          case LLM_ARCH_DEEPSEEK2:
-diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+diff --git i/src/llama-context.cpp w/src/llama-context.cpp
 index 77c9d4b..87960e2 100644
---- a/src/llama-context.cpp
-+++ b/src/llama-context.cpp
+--- i/src/llama-context.cpp
++++ w/src/llama-context.cpp
 @@ -4577,7 +4577,7 @@ llama_context * llama_init_from_model(
          params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
      }
@@ -388,10 +438,10 @@ index 77c9d4b..87960e2 100644
          if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
              LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
              params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+diff --git i/src/llama-model-loader.cpp w/src/llama-model-loader.cpp
 index ca75d58..0cb96e9 100644
---- a/src/llama-model-loader.cpp
-+++ b/src/llama-model-loader.cpp
+--- i/src/llama-model-loader.cpp
++++ w/src/llama-model-loader.cpp
 @@ -1146,6 +1146,10 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
              {
                  op_tensor = ggml_scale(ctx, w, 1.0f);
@@ -403,10 +453,10 @@ index ca75d58..0cb96e9 100644
          default:
              GGML_ABORT("%s: missing test for op %s for tensor %s", __func__, ggml_op_name(op), w->name);
      }
-diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+diff --git i/src/llama-model.cpp w/src/llama-model.cpp
 index 57d3a03..347fad8 100644
---- a/src/llama-model.cpp
-+++ b/src/llama-model.cpp
+--- i/src/llama-model.cpp
++++ w/src/llama-model.cpp
 @@ -596,6 +596,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
              // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
              return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};

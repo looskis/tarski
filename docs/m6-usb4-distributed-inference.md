@@ -89,15 +89,16 @@ Microbenchmarking Mesa Borealis (`libvulkan_asahi.so`) on Tarski Linux `7.3.0` (
 1. **Kernel (`aurora.ko`):** admit multi-dispatch CDM command buffers containing in-encoder compute barriers without splitting into separate DRM kicks.
 2. **Mesa Borealis (`libvulkan_asahi.so`):** emit in-encoder AGX3 CDM barriers rather than flushing the command buffer on `vkCmdPipelineBarrier`, and fix the AGX3 binary packer's `exp2` rejection in `flash_attn_f32_f16_aligned` (currently requires `-fa 0` whenever `Vulkan0` is active).
 
-**Update — Verified 8.3× Linux G18G Vulkan Breakthrough (`7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel`, Dec 17, 2026):**
-Deploying the Dec 17, 2026 `aurora.ko` kernel (`7.3.0-1-73-ARCH`) + `mesa-aurora` / `vulkan-aurora` `27.0.0-devel` (`libvulkan_aurora.so`, Vulkan `1.4.370`) on Node 2 unlocked **`fp16: dot2 | bf16: 1 | matrix cores: NV_coopmat2`** and **Flash Attention (`-fa 1`)** on Apple M6 G18G Linux Vulkan:
+**Update — Verified 8.8× Linux G18G Vulkan Breakthrough & Runtime `23.3 GiB` Dual-GPU VRAM Unlock (`7.3.0-1-77-ARCH` + `Mesa 27.0.0-devel`, Dec 18, 2026):**
+Deploying the paired Dec 18, 2026 `aurora.ko` kernel (`7.3.0-1-77-ARCH`) + `mesa-aurora` / `vulkan-aurora` `27.0.0-devel` (`git-bf3dbbe67b`, `libvulkan_aurora.so`, Vulkan `1.4.370`) on **both** Apple M6 minis unlocked **`fp16: dot2 | bf16: 1 | matrix cores: NV_coopmat2`** and **Flash Attention (`-fa 1`)** across both Linux nodes:
 
 | Linux G18G `Vulkan0` Driver Stack (`Qwen2.5-7B-Q4_K_M`) | Capabilities | `-fa 1` | `pp512` (tok/s) | `tg128` (tok/s) | vs Old Linux Vulkan |
 | --- | --- | :---: | ---: | ---: | --- |
 | `7.3.0-tarski-phase2-r1+` + `Mesa 26.3.0-devel` (Nov 26) | `fp16: 1`, `bf16: 0`, `matrix cores: none` | Crash (`exp2`) | `250.53 ± 0.65` | `3.22 ± 0.10` | baseline |
-| **`7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel` (Dec 17, over RDMA)** | **`fp16: dot2`, `bf16: 1`, `NV_coopmat2`** | **Pass** | **`338.54 ± 0.48`** | **`26.72 ± 0.03`** | **`+35%` pp / `8.3×` tg (`91%` of macOS Metal4 `29.34`!)** |
+| `7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel` (Dec 17, Node 2 over RDMA) | `fp16: dot2`, `bf16: 1`, `NV_coopmat2` | Pass | `338.54 ± 0.48` | `26.72 ± 0.03` | `+35%` pp / `8.3×` tg (`91%` of Metal4) |
+| **`7.3.0-1-77-ARCH` + `Mesa 27.0.0-devel` (Dec 18, Solo Node 1)** | **`fp16: dot2`, `bf16: 1`, `NV_coopmat2`** | **Pass** | **`343.52 ± 0.14`** | **`28.34 ± 0.03`** | **`+37%` pp / `8.8×` tg (`96.6%` of macOS Metal4 `29.34`!)** |
 
-*Note:* Testing `Mesa 27.0.0` `libvulkan_aurora.so` alone on the older Nov 26 `aurora.ko` returned `vk::Queue::submit: ErrorDeviceLost`, confirming that the 8.3× decode unlock requires the paired Dec 17 `aurora.ko` + `Mesa 27.0.0` stack. Default `aurora.ko` Vulkan heap budget is `50%` of RAM (`7.29 GiB` on a 16 GiB mini).
+*Runtime VRAM Heap Unlock:* Writing `echo 80 > /sys/devices/platform/soc/580000000.gpu/gpu_mem_limit_pct` (or `85`) raises the per-node Vulkan heap live with zero reboot from `7.26 GiB` (default `50%`) → **`11.6–12.4 GiB` per node (`23.3+ GiB` combined Dual-GPU VRAM)**, allowing `Gemma 4 26B-A4B` (`15.77 GiB`) and `Inkling 2 Mini 26.4B` (`16.27 GiB`) to load **100% in Dual-GPU Linux Vulkan VRAM**. Testing `Mesa 27.0.0` `libvulkan_aurora.so` alone on the older Nov 26 `aurora.ko` returned `vk::Queue::submit: ErrorDeviceLost`, confirming that the unlock requires the paired Dec 17/18 `aurora.ko` + `Mesa 27.0` stack.
 
 ---
 
@@ -108,7 +109,7 @@ Applying [`patches/llama-cpp-tarski-distributed.patch`](../patches/llama-cpp-tar
 1. **Hybrid Low-Latency P2P AllReduce (`comm_allreduce_pairwise`):**
    - **Full-duplex simultaneous exchange** for decode partials (`≤ 64 KiB`), halving wire RTT on 40 Gbps USB4.
    - **Zero-dispatch CPU accumulate (`0.3 µs`)** on host-backed buffers instead of launching a 9-thread `GGML_OP_ADD` graph (`~30 µs`).
-   - **Async GPU reduce (`GGML_OP_ADD`)** on Metal4/Vulkan buffers — avoids a synchronous `ggml_backend_tensor_set(t_dst)` Metal blit stall that otherwise regresses decode by `20–24%` (`27.63 → 20.59 tok/s`).
+   - **Async GPU reduce (`GGML_OP_ADD`) & Vulkan async tensor-lifetime fix:** On Metal4 buffers, async `GGML_OP_ADD` avoids a synchronous `ggml_backend_tensor_set(t_dst)` Metal blit stall (`-24%` regression). On **Vulkan**, upstream `ggml_vk_build_graph` retains pointers to tensors in `unsynced_nodes` until the next `ggml_backend_synchronize`, so freeing a local `ggml_context` or reusing `request_ctx()` inside `comm_allreduce_pairwise` triggered a `SIGSEGV` in `ggml_vk_build_graph`; keeping a persistent `state.ar_ctx` + cloned `t_dst` metadata alive until the next sync fixes Dual-GPU Vulkan `-sm tensor` with zero extra GPU syncs. Setting `TARSKI_RPC_UMA_CPU_ADD=1` additionally uses `0.5 µs` CPU `f32` accumulate + `eHostVisible` UMA `memcpy` for small decode partials (`≤ 64 KiB`), lifting Dual-GPU Vulkan `Qwen2.5-7B` `-sm tensor` decode by **`+22.8%`** (`14.38 → 17.66 tok/s`, verified coherent).
    - **Generalized `world >= 2` N-node AllReduce** (`comm_init` unlocks `world >= 3` via rank-0 gather-reduce-broadcast over P2P comm sockets without requiring NCCL/MPI).
    - **Important:** Each rank in `-sm tensor` must run in its own `ggml-rpc-server` process; placing multiple devices inside one single-threaded `ggml-rpc-server` serializes `comm_init` and falls back to slow host-mediated reduction.
 2. **Small-Packet RPC Coalescing (`TARSKI_RPC_PACK=1`) & Socket Low-Latency Flags:**
@@ -153,17 +154,25 @@ All tests run with Node 1 on Tarski Linux (`7.3.0`, `performance` governor `3.92
 
 ### Pure Linux ↔ Linux 40 Gbps USB4 + `rxe0` RoCEv2 RDMA Results (`MTU 9000` → `rxe0 MTU 4096`)
 
-Both Apple M6 Mac minis running Linux (`Node 1: 7.3.0-tarski-phase2-r1+` and `Node 2: 7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel`, matched `3.924 / 2.940 GHz` `performance`, `tarski-fan-watchdog` active, Btrfs `[0,0,0,0,0]` on both nodes):
+Both Apple M6 Mac minis running matched Dec 18 **`7.3.0-1-77-ARCH` + `Mesa 27.0.0-devel`** (`NV_coopmat2`, `bf16`, `fp16: dot2`, `-fa 1`, `gpu_mem_limit_pct=80..85` = **`23.3+ GiB` combined Dual-GPU VRAM**, `3.924 / 2.940 GHz` `performance`, `tarski-fan-watchdog` active, Btrfs `[0,0,0,0,0]` on both nodes):
 
 | Model | Size | Linux↔Linux Topology & Transport | `pp512` (tok/s) | `tg128` (tok/s) | Highlights |
 | --- | ---: | --- | ---: | ---: | --- |
 | **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | `CPU \|\| CPU` P2P `-sm tensor` (**Pure TCP**, `MTU 9000`) | `36.29 ± 0.07` | `20.50 ± 0.02` | Baseline without RDMA |
-| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RoCEv2 RDMA)** | **`112.86 ± 4.48`** | **`36.23 ± 0.93`** | **All-time record! `3.11×` pp / `+76.7%` tg vs TCP; beats Linux+macOS Metal4 (`36.12`)!** |
-| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **Node 2 `Mesa 27.0` `Vulkan0` (`NV_coopmat2`, `-fa 1`, `rxe0`)** | **`338.54 ± 0.48`** | **`26.72 ± 0.03`** | **8.3× faster Linux Vulkan decode (`91%` of Metal4)!** |
-| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RoCEv2 RDMA)** | **`137.26 ± 0.26`** | **`23.68 ± 0.71`** | **`conc=4`: `46.31 tok/s` (`13.88`/u — beats Linux+macOS `13.21`/u!)**, `conc=8`: `44.45` (`6.38`/u) @ `69.9 °C`; coherent |
-| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | `Node 1 SME2 + Node 2 Vulkan0 (Mesa 27.0)` (`-sm layer ngl=12`, `rxe0`) | `154.48 ± 30.93` | `16.65 ± 0.08` | Fits inside `7.29 GiB` default Vulkan heap |
-| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RoCEv2 RDMA)** | `18.67` *(N2 throttled)* | `11.16 ± 0.24` | Coherent (`17×20+17×3`); scales to `N` Linux nodes |
-| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | `Node 1 SME2 + Node 2 Vulkan0 (Mesa 27.0)` (`split9`, `rxe0`) | **`69.62 ± 0.33`** | `4.31 ± 0.00` | Prefill **+18.4% faster** than macOS Metal4 `split9` (`58.81`) |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RDMA)** | `112.86 ± 4.48` | **`36.23 ± 0.93`** | **All-time `B=1` decode record!** (`3.11×` pp / `+76.7%` tg vs TCP; beats Linux+macOS Metal4 `36.12`) |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | Solo Node 1 `Mesa 27.0` `Vulkan0` (`NV_coopmat2`, `-fa 1`) | `343.52 ± 0.14` | `28.34 ± 0.03` | **`8.8×` faster Linux Vulkan (`96.6%` of Metal4 `29.34`!)** |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **Dual-GPU `Vulkan0 \|\| Vulkan0` P2P `-sm tensor` (`rxe0`)** | **`534.51 ± 1.04`** | `17.66 ± 0.57` | **`1.56×` superlinear Dual-GPU prefill** (`4.74×` vs `CPU\|\|CPU`); `+22.8%` tg via `UMA_CPU_ADD=1`; coherent (`391`, `Paris`) |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **Dual-GPU `Vulkan0 + Vulkan0` `-sm layer` (`rxe0`)** | `336.71 ± 0.58` | `27.36 ± 0.01` | Near-zero inter-node layer-split overhead (`96.5%` of solo GPU) |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RDMA)** | `137.26 ± 0.26` | **`23.68 ± 0.71`** | **Best pure-Linux `B=1` decode**; `conc=4`: `46.31` (`13.88`/u), `conc=8`: `44.45` @ `69.9 °C` |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **Dual-GPU `Vulkan0 + Vulkan0` `-sm layer` (`rxe0`, 100% VRAM!)** | **`482.13 ± 9.61`** | `10.32 ± 0.02` | **ALL-TIME PREFILL (`1.89×` vs Metal4 `255.09`, `3.51×` vs `CPU\|\|CPU`) & SERVING RECORD: `conc=4`: `33.54`, `conc=8`: `56.35`, `conc=16`: `92.23`, `conc=24`: `147.74 tok/s` (`6.94`/u, coherent, `63.5 °C`)!** |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **Dual-GPU `Vulkan0 \|\| Vulkan0` P2P `-sm tensor` (`rxe0`, 100% VRAM!)** | **`387.50 ± 9.62`** | `5.96 ± 0.01` | `2.43×` faster `-sm tensor` prefill than Linux+macOS Metal4 (`159.57`) |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RDMA)** | `18.67` *(N2 throttled)* | **`11.16 ± 0.24`** | Best pure-Linux `B=1` decode; coherent, scales to `N` Linux nodes |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | `Node 1 SME2 + Node 2 Vulkan0` (`split9`, `rxe0`) | **`69.62 ± 0.33`** | `4.31 ± 0.00` | Prefill **+18.4% faster** than macOS Metal4 `split9` (`58.81`) |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | **Dual-GPU `Vulkan0 \|\| Vulkan0` P2P `-sm tensor` (`rxe0`, 100% VRAM!)** | **`53.49 ± 2.37`** | `3.25 ± 0.01` | First-ever 100% Dual-GPU Linux Vulkan MoE TP (beats Linux+macOS Metal4 `-sm tensor` `51.50`) |
+
+**Pure-Linux Engine Selection Rule (`7.3.0-1-77-ARCH` + `Mesa 27.0`):**
+- **Heavy prompt prefill & multi-user serving (`conc ≥ 8`):** Run **Dual-GPU `Vulkan0 + Vulkan0` (`-sm layer`, `gpu_mem_limit_pct=80`)** — hits **`482–535 tok/s` prefill** and scales nearly linearly with batch size up to **`147.74 tok/s`** (`conc=24` on `Gemma 4 26B-A4B`, **`2.59×` faster** than our previous Linux+macOS Metal4 record `57.03`!), amortizing Borealis's `~80 µs` per-op floor across 24 parallel streams.
+- **Lowest-latency single-user decode (`B=1`):** Run **`CPU || CPU` P2P `-sm tensor` over `rxe0` RDMA** (`36.23 tok/s` `Qwen2.5-7B`, `23.68 tok/s` `Gemma 4 26B-A4B`, `11.16 tok/s` `Inkling 2 Mini`).
 
 ### 5-Engine All-Silicon Co-Execution (`Gemma 4 26B-A4B -sm tensor conc=4`)
 

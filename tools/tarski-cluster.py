@@ -148,8 +148,11 @@ def generate_plan(args: argparse.Namespace) -> dict:
         rpc_endpoints.append(f"{ip}:{port}")
         # Note: pin hardware USB4 NHI IRQs to E-cores (tune-linux), NOT the RPC server
         # process itself; taskset on ggml-rpc-server caused thread contention (-22% decode).
+        env_prefix = "TARSKI_RPC_PACK=1"
+        if args.worker_device.startswith("Vulkan"):
+            env_prefix += " TARSKI_RPC_UMA_CPU_ADD=1 GGML_VK_MAX_NODES_PER_SUBMIT=2000"
         cmd = (
-            f"TARSKI_RPC_PACK=1 {args.bin_dir}/ggml-rpc-server "
+            f"{env_prefix} {args.bin_dir}/ggml-rpc-server "
             f"-H {ip} -p {port} -d {args.worker_device} -t {args.threads}"
         )
         worker_cmds.append({"node": node, "endpoint": f"{ip}:{port}", "command": cmd})
@@ -184,6 +187,7 @@ def generate_plan(args: argparse.Namespace) -> dict:
             "sysctl -w net.core.busy_poll=50 net.core.busy_read=50 net.ipv4.tcp_low_latency=1",
             "sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216",
             "ip link set dev thunderbolt0 mtu 9000  # Linux<->Linux: unlocks rxe0 RoCEv2 MTU 4096 (69 us min RTT); keep 1500 for macOS bridge0",
+            "echo 80 > /sys/devices/platform/soc/580000000.gpu/gpu_mem_limit_pct  # raises Vulkan0 heap from 7.26 -> 11.6 GiB/node (23.3 GiB dual-GPU)",
         ],
         "static_routes": routes,
         "workers": worker_cmds,
@@ -224,6 +228,10 @@ def cmd_tune_linux(args: argparse.Namespace) -> int:
         actions.append(f"modprobe rdma_rxe && rdma link add rxe0 type rxe netdev {args.iface}")
     elif args.rdma == "siw":
         actions.append(f"modprobe siw && rdma link add siw0 type siw netdev {args.iface}")
+    if args.gpu_mem_limit_pct:
+        actions.append(
+            f"echo {args.gpu_mem_limit_pct} > /sys/devices/platform/soc/580000000.gpu/gpu_mem_limit_pct"
+        )
 
     print("# Tarski OS USB4 Low-Latency Tuning Actions")
     for act in actions:
@@ -270,6 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_tune.add_argument("--irq-cpus", default="5,6", help="Comma-separated E-core IDs for USB4 NHI IRQs")
     p_tune.add_argument("--mtu", type=int, default=0, help="Optional MTU (9000 for Linux<->Linux rxe0 RoCEv2 MTU 4096)")
     p_tune.add_argument("--rdma", choices=("none", "rxe", "siw"), default="none")
+    p_tune.add_argument("--gpu-mem-limit-pct", type=int, default=0, help="Optional G18G Vulkan VRAM limit pct (e.g. 80 -> 11.6 GiB/node on 16 GiB M6)")
     p_tune.add_argument("--forward", action="store_true", help="Enable IPv4 forwarding for N>=3 daisy chains")
     p_tune.add_argument("--apply", action="store_true", help="Execute commands (requires root)")
 
