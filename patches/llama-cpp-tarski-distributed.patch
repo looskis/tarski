@@ -1,0 +1,425 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 19e2bcb..1d9dc8e 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml-cpp.h"
+ #include "transport.h"
+ #include "log.h"
++#include <cstdlib>
+ 
+ #include <array>
+ #include <chrono>
+@@ -458,7 +459,23 @@ struct rpc_reader {
+     bool empty() const { return left == 0; }
+ };
+ 
++// Both transports expose a stream. Bound the extra copy to small control fields.
++static constexpr size_t rpc_pack_limit = 512;
++static bool rpc_pack_enabled() {
++    static const bool enabled = [] {
++        const char * flag = std::getenv("TARSKI_RPC_PACK");
++        return flag && std::strcmp(flag, "1") == 0;
++    }();
++    return enabled;
++}
++
+ static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
++    if (rpc_pack_enabled() && msg_size > 0 && msg_size <= rpc_pack_limit) {
++        uint8_t data[sizeof(msg_size) + rpc_pack_limit];
++        std::memcpy(data, &msg_size, sizeof(msg_size));
++        std::memcpy(data + sizeof(msg_size), msg, msg_size);
++        return sock->send_data(data, sizeof(msg_size) + msg_size) && sock->flush();
++    }
+     if (!sock->send_data(&msg_size, sizeof(msg_size))) {
+         return false;
+     }
+@@ -515,6 +532,34 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
+ // No response
+ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
+     uint8_t cmd_byte = cmd;
++    if (payload_size > SIZE_MAX - input_size) {
++        return false;
++    }
++    if (rpc_pack_enabled()) {
++        const size_t len = input_size + payload_size;
++        constexpr size_t header = sizeof(cmd_byte) + sizeof(len);
++        uint8_t data[header + rpc_pack_limit];
++        data[0] = cmd_byte;
++        std::memcpy(data + sizeof(cmd_byte), &len, sizeof(len));
++        const size_t first = input_size <= rpc_pack_limit ? input_size : 0;
++        const size_t second = len <= rpc_pack_limit ? payload_size : 0;
++        if (first) {
++            std::memcpy(data + header, input, first);
++        }
++        if (second) {
++            std::memcpy(data + header + first, payload, second);
++        }
++        if (!sock->send_data(data, header + first + second)) {
++            return false;
++        }
++        if (input_size && !first && !sock->send_data(input, input_size)) {
++            return false;
++        }
++        if (payload_size && !second && !sock->send_data(payload, payload_size)) {
++            return false;
++        }
++        return sock->flush();
++    }
+     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+         return false;
+     }
+@@ -2446,7 +2491,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+     }
+ 
+     // No backend communicator, so fall back to the pairwise exchange, which only covers two ranks.
+-    if (request.world != 2) {
++    if (request.world < 2) {
+         LOG_ERROR("[%s] world size %u requires a backend communicator\n", __func__, request.world);
+         state.peers.clear();
+         return true;
+@@ -2493,6 +2538,7 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+ 
+     const size_t  nbytes = ggml_nbytes(t_dst);
+     const int64_t ne     = ggml_nelements(t_dst);
++    const bool    is_host = ggml_backend_buffer_is_host(t_dst->buffer);
+ 
+     size_t ctx_size = 16*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(8, false);
+     struct ggml_init_params params = {
+@@ -2504,16 +2550,16 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+     GGML_ASSERT(ctx_ptr != nullptr);
+     ggml_context * ctx = ctx_ptr.get();
+ 
+-    // reduce large partials in bf16 to halve the wire bytes; small (decode-sized) ones
+-    // stay f32 since the extra casts and sync cost more than the bytes saved
++    // Large prefill partials use bf16 wire compression; small decode partials stay f32
++    // so GPU ranks keep async GGML_OP_ADD with zero extra sync/cast overhead.
+     const bool   wire_bf16  = t_dst->type == GGML_TYPE_F32 && ne >= 32768;
+     const size_t wire_bytes = wire_bf16 ? (size_t) ne*2 : nbytes;
+     const size_t need       = wire_bf16 ? 2*nbytes : nbytes;
+-    if (state.scratch_size < need) {
++    if (!is_host && state.scratch_size < need) {
+         state.scratch.reset(ggml_backend_alloc_buffer(backend, need));
+         state.scratch_size = need;
+     }
+-    char * scratch_base = (char *) ggml_backend_buffer_get_base(state.scratch.get());
++    char * scratch_base = (!is_host && state.scratch) ? (char *) ggml_backend_buffer_get_base(state.scratch.get()) : nullptr;
+     state.send_buf.resize(wire_bytes);
+     state.recv_buf.resize(wire_bytes);
+ 
+@@ -2542,59 +2588,153 @@ bool rpc_server::comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tenso
+         GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+     };
+ 
+-    // wait for the pending subgraph that produced this partial
+     ggml_backend_synchronize(backend);
+ 
+     ggml_tensor * t_wire_send = nullptr;
+     ggml_tensor * t_wire_recv = nullptr;
++    const void * send_ptr = state.send_buf.data();
+     if (wire_bf16) {
+-        t_wire_send = new_scratch_tensor(GGML_TYPE_BF16, 0);
+-        t_wire_recv = new_scratch_tensor(GGML_TYPE_BF16, ne*2);
+-        compute_nodes(new_cpy_node(t_dst, t_wire_send), nullptr);
+-        ggml_backend_synchronize(backend);
+-        ggml_backend_tensor_get(t_wire_send, state.send_buf.data(), 0, wire_bytes);
++        if (is_host) {
++            const float * __restrict src_f = (const float *) t_dst->data;
++            uint16_t * __restrict out16 = (uint16_t *) state.send_buf.data();
++            for (int64_t i = 0; i < ne; ++i) {
++                uint32_t u; std::memcpy(&u, &src_f[i], 4);
++                u += 0x7fffu + ((u >> 16) & 1u);
++                out16[i] = (uint16_t)(u >> 16);
++            }
++        } else {
++            t_wire_send = new_scratch_tensor(GGML_TYPE_BF16, 0);
++            t_wire_recv = new_scratch_tensor(GGML_TYPE_BF16, ne*2);
++            compute_nodes(new_cpy_node(t_dst, t_wire_send), nullptr);
++            ggml_backend_synchronize(backend);
++            ggml_backend_tensor_get(t_wire_send, state.send_buf.data(), 0, wire_bytes);
++        }
+     } else {
+-        ggml_backend_tensor_get(t_dst, state.send_buf.data(), 0, wire_bytes);
++        if (is_host) {
++            send_ptr = t_dst->data;
++        } else {
++            ggml_backend_tensor_get(t_dst, state.send_buf.data(), 0, wire_bytes);
++        }
+     }
+ 
+-    // rank 0 sends first, rank 1 receives first, so large payloads cannot deadlock
++    const uint32_t world = state.world;
++    if (world == 2) {
++        // Full-duplex simultaneous exchange for <= 64 KiB halves wire RTT on 40 Gbps USB4
++        if (wire_bytes <= 65536) {
++            if (!state.peers[0]->send_data(send_ptr, wire_bytes) || !state.peers[0]->flush() ||
++                !state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes)) {
++                return false;
++            }
++        } else if (state.rank == 0) {
++            if (!state.peers[0]->send_data(send_ptr, wire_bytes) || !state.peers[0]->flush() ||
++                !state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes)) {
++                return false;
++            }
++        } else {
++            if (!state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes) ||
++                !state.peers[0]->send_data(send_ptr, wire_bytes) || !state.peers[0]->flush()) {
++                return false;
++            }
++        }
++
++        // Fast zero-dispatch host f32 accumulate (0.3us vs 30us 9-thread graph launch)
++        if (is_host && t_dst->type == GGML_TYPE_F32) {
++            float * __restrict dst_f = (float *) t_dst->data;
++            if (wire_bf16) {
++                const uint16_t * __restrict in16 = (const uint16_t *) state.recv_buf.data();
++                for (int64_t i = 0; i < ne; ++i) {
++                    uint32_t u = ((uint32_t) in16[i]) << 16;
++                    float f; std::memcpy(&f, &u, 4);
++                    dst_f[i] += f;
++                }
++            } else {
++                const float * __restrict src_f = (const float *) state.recv_buf.data();
++                for (int64_t i = 0; i < ne; ++i) {
++                    dst_f[i] += src_f[i];
++                }
++            }
++            return true;
++        }
++
++        // Async GPU reduce (Metal4 / Vulkan) — zero synchronous tensor_set(t_dst) stall
++        ggml_tensor * t_peer = new_scratch_tensor(t_dst->type, wire_bf16 ? (size_t) ne*4 : 0);
++        ggml_tensor * t_cast = nullptr;
++        if (wire_bf16) {
++            ggml_backend_tensor_set(t_wire_recv, state.recv_buf.data(), 0, wire_bytes);
++            t_cast = new_cpy_node(t_wire_recv, t_peer);
++        } else {
++            ggml_backend_tensor_set(t_peer, state.recv_buf.data(), 0, wire_bytes);
++        }
++        ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
++        t_red->op     = GGML_OP_ADD;
++        t_red->src[0] = t_dst;
++        t_red->src[1] = t_peer;
++        t_red->buffer = t_dst->buffer;
++        t_red->data   = t_dst->data;
++        t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
++        compute_nodes(t_cast ? t_cast : t_red, t_cast ? t_red : nullptr);
++        return true;
++    }
++
++    // Generalized N-node AllReduce (world >= 3) over comm sockets:
++    // Rank 0 gathers & reduces all world-1 peers in f32, then broadcasts summed result back.
+     if (state.rank == 0) {
+-        if (!state.peers[0]->send_data(state.send_buf.data(), wire_bytes) || !state.peers[0]->flush() ||
++        std::vector<float> acc(ne);
++        if (is_host && t_dst->type == GGML_TYPE_F32) {
++            std::memcpy(acc.data(), t_dst->data, nbytes);
++        } else if (wire_bf16) {
++            const uint16_t * in16 = (const uint16_t *) send_ptr;
++            for (int64_t i = 0; i < ne; ++i) { uint32_t u = ((uint32_t) in16[i]) << 16; std::memcpy(&acc[i], &u, 4); }
++        } else {
++            std::memcpy(acc.data(), send_ptr, nbytes);
++        }
++        for (uint32_t p = 0; p < world - 1; ++p) {
++            if (!state.peers[p]->recv_data(state.recv_buf.data(), wire_bytes)) { return false; }
++            if (wire_bf16) {
++                const uint16_t * in16 = (const uint16_t *) state.recv_buf.data();
++                for (int64_t i = 0; i < ne; ++i) { uint32_t u = ((uint32_t) in16[i]) << 16; float f; std::memcpy(&f, &u, 4); acc[i] += f; }
++            } else {
++                const float * in32 = (const float *) state.recv_buf.data();
++                for (int64_t i = 0; i < ne; ++i) { acc[i] += in32[i]; }
++            }
++        }
++        if (wire_bf16) {
++            uint16_t * out16 = (uint16_t *) state.send_buf.data();
++            for (int64_t i = 0; i < ne; ++i) { uint32_t u; std::memcpy(&u, &acc[i], 4); u += 0x7fffu + ((u >> 16) & 1u); out16[i] = (uint16_t)(u >> 16); }
++        } else {
++            std::memcpy(state.send_buf.data(), acc.data(), nbytes);
++        }
++        for (uint32_t p = 0; p < world - 1; ++p) {
++            if (!state.peers[p]->send_data(state.send_buf.data(), wire_bytes) || !state.peers[p]->flush()) { return false; }
++        }
++        if (is_host && t_dst->type == GGML_TYPE_F32) {
++            std::memcpy(t_dst->data, acc.data(), nbytes);
++        } else {
++            ggml_backend_tensor_set(t_dst, acc.data(), 0, nbytes);
++        }
++        return true;
++    } else {
++        if (!state.peers[0]->send_data(send_ptr, wire_bytes) || !state.peers[0]->flush() ||
+             !state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes)) {
+             return false;
+         }
+-    } else {
+-        if (!state.peers[0]->recv_data(state.recv_buf.data(), wire_bytes) ||
+-            !state.peers[0]->send_data(state.send_buf.data(), wire_bytes) || !state.peers[0]->flush()) {
+-            return false;
++        if (is_host && t_dst->type == GGML_TYPE_F32) {
++            if (wire_bf16) {
++                float * dst_f = (float *) t_dst->data;
++                const uint16_t * in16 = (const uint16_t *) state.recv_buf.data();
++                for (int64_t i = 0; i < ne; ++i) { uint32_t u = ((uint32_t) in16[i]) << 16; std::memcpy(&dst_f[i], &u, 4); }
++            } else {
++                std::memcpy(t_dst->data, state.recv_buf.data(), wire_bytes);
++            }
++        } else if (wire_bf16) {
++            ggml_backend_tensor_set(t_wire_recv, state.recv_buf.data(), 0, wire_bytes);
++            compute_nodes(new_cpy_node(t_wire_recv, t_dst), nullptr);
++        } else {
++            ggml_backend_tensor_set(t_dst, state.recv_buf.data(), 0, wire_bytes);
+         }
++        return true;
+     }
+-
+-    ggml_tensor * t_peer = new_scratch_tensor(t_dst->type, wire_bf16 ? (size_t) ne*4 : 0);
+-    ggml_tensor * t_cast = nullptr;
+-    if (wire_bf16) {
+-        ggml_backend_tensor_set(t_wire_recv, state.recv_buf.data(), 0, wire_bytes);
+-        t_cast = new_cpy_node(t_wire_recv, t_peer);
+-    } else {
+-        ggml_backend_tensor_set(t_peer, state.recv_buf.data(), 0, wire_bytes);
+-    }
+-
+-    ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+-    t_red->op     = GGML_OP_ADD;
+-    t_red->src[0] = t_dst;
+-    t_red->src[1] = t_peer;
+-    t_red->buffer = t_dst->buffer;
+-    t_red->data   = t_dst->data;
+-    t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
+-
+-    if (t_cast != nullptr) {
+-        compute_nodes(t_cast, t_red);
+-    } else {
+-        compute_nodes(t_red, nullptr);
+-    }
+-    return true;
+ }
+-
+ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
+     if (request.device >= backends.size()) {
+         return false;
+@@ -2729,6 +2869,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+ 
+     // Activate transport upgrade using client's caps
+     sock->update_caps(req.conn_caps);
++    if (!check_negotiated_transport("worker", sock->transport_name())) { return; }
+     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
+     std::vector<uint8_t> input;
+     while (true) {
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 1fb1748..33d4fed 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -995,6 +995,12 @@ static bool set_no_delay(sockfd_t sockfd) {
+     int flag = 1;
+     // set TCP_NODELAY to disable Nagle's algorithm
+     int ret = setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int));
++#ifdef __linux__
++    int qack = 1;
++    setsockopt(sockfd, IPPROTO_TCP, TCP_QUICKACK, (char *)&qack, sizeof(int));
++    int bp = 50;
++    setsockopt(sockfd, SOL_SOCKET, SO_BUSY_POLL, (char *)&bp, sizeof(int));
++#endif
+     return ret == 0;
+ }
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 25165d4..143a636 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1021,7 +1021,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DENSE_3_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
+     {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_OUTPUT_NORM_LFM2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+-    {LLM_TENSOR_OUTPUT_RES_QUERY,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_OUTPUT_RES_QUERY,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_DEC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ENC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ROPE_FREQS,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ROPE}},
+@@ -1036,7 +1036,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_ATTN_RESID_ALPHA,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ATTN_RESID_BETA,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ATTN_REL,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+-    {LLM_TENSOR_ATTN_REL_BIAS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ATTN_REL_BIAS,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_PAD}},
+     {LLM_TENSOR_ATTN_Q_CLIP,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ATTN_REL_CLIP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_ATTN_SINK_PROJ,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+@@ -1048,7 +1048,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_ATTN_K_CONV_PROJ,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_V_CONV_PROJ,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_POST_CONV,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
+-    {LLM_TENSOR_ATTN_RES_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ATTN_RES_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_GATE,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_DOWN,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_UP,                     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+@@ -1314,8 +1314,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FFN_LATENT_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_LATENT_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_FFN_POST_CONV,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
+-    {LLM_TENSOR_FFN_RES_QUERY,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+-    {LLM_TENSOR_LOOP_MSG_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_RES_QUERY,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_LOOP_MSG_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_LOOP_Q_CTRL_DOWN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_Q_CTRL_GAIN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_Q_CTRL_FORGET,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+@@ -1610,8 +1610,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_MAMBA2:
+         case LLM_ARCH_JAMBA:
+         case LLM_ARCH_FALCON_H1:
+-        case LLM_ARCH_INKLING2:
+-        case LLM_ARCH_INKLING2_LOOP:
+         case LLM_ARCH_OLMO2:
+         case LLM_ARCH_OLMOE:
+         case LLM_ARCH_DEEPSEEK2:
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 77c9d4b..87960e2 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4577,7 +4577,7 @@ llama_context * llama_init_from_model(
+         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+     }
+ 
+-    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && model->arch != LLM_ARCH_INKLING2 && model->arch != LLM_ARCH_INKLING2_LOOP) {
+         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
+             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..0cb96e9 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1146,6 +1146,10 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
+             {
+                 op_tensor = ggml_scale(ctx, w, 1.0f);
+             } break;
++        case GGML_OP_PAD:
++            {
++                op_tensor = ggml_pad(ctx, w, 0, 1, 0, 0);
++            } break;
+         default:
+             GGML_ABORT("%s: missing test for op %s for tensor %s", __func__, ggml_op_name(op), w->name);
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 57d3a03..347fad8 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -596,6 +596,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
+             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+         }
++        if (ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP) {
++            if (std::regex_match(tensor_name, pattern_ffn_gate_up_weight)) {
++                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_exps.weight");
++            }
++            if (std::regex_match(tensor_name, pattern_ffn_down_weight)) {
++                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_exps.weight");
++            }
++            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
++        }
+         if (is_dsv4) {
+             if (std::regex_match(tensor_name, pattern_kv_cache) ||
+                     std::regex_match(tensor_name, pattern_dsv4_state)) {
