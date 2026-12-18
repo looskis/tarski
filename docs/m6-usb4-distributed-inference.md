@@ -57,7 +57,19 @@ Measured directly between two Apple M6 Mac minis over a passive 40 Gbps USB4/TB4
    - `net.core.rmem_max=16777216`, `net.core.wmem_max=16777216`
    - Per-socket `TCP_NODELAY` + `TCP_QUICKACK` + `SO_BUSY_POLL=50` (applied in `transport.cpp`)
    - `TARSKI_RPC_PACK=1` to coalesce small (`≤ 512 B`) RPC framing headers into a single write/flush
-   - **Linux↔Linux links:** raise `mtu 65520` on `thunderbolt0` and optionally attach software RDMA (`rdma_rxe` or `siw`) via `tools/tarski-cluster.py tune-linux --mtu 65520 --rdma siw`. Keep `mtu 1500` when peering with macOS `bridge0`.
+   - **Linux↔Linux 40 Gbps USB4 (`thunderbolt0` ↔ `thunderbolt0`, `10.42.0.1/30` ↔ `10.42.0.2/30`):**
+
+| MTU | Min RTT | TCP TX (`iperf3 -P 4`) | TCP RX (`iperf3 -R -P 4`) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `65520` | `0.144 ms` | `25.9 Gbps` | `5.82 Gbps` | `thunderbolt_net` ring drops under jumbo TX burst |
+| **`9000`** | **`0.069 ms` (`69 µs`)** | `30.7 Gbps` | `19.6 Gbps` | **Best RDMA setting: unlocks `rxe0` RoCEv2 `MTU 4096`!** |
+| **`1500`** | `0.129 ms` | **`32.6 Gbps`** | **`27.2 Gbps`** | Best raw TCP throughput (and required for macOS `bridge0`) |
+
+   - **Linux↔Linux RDMA (`rxe0` RoCEv2 + `siw0` SoftiWARP) & `llama.cpp` Auto-Negotiation:**
+     - Building `llama.cpp` with `-DGGML_RPC_RDMA=ON` links `libibverbs` + `librdmacm` and auto-negotiates **`rxe0` RoCEv2 (`mtu=4096`, `inline=256`)** directly over `thunderbolt0` (avoid registering both `siw0` and `rxe0` simultaneously so peer-to-peer sockets negotiate the same setup path).
+     - On `Qwen2.5-7B` Linux↔Linux `CPU || CPU` P2P `-sm tensor`, **`rxe0` RoCEv2 (`mtu=4096`) beat Pure TCP (`MTU 9000`) by `3.11×` on prefill (`112.86` vs `36.29 tok/s`) and `+76.7%` on decode (`36.23` vs `20.50 tok/s`)**.
+     - **Sustained Linux P-core cap (`3.924 GHz`):** Capping `policy0/scaling_max_freq` at `3924000` (instead of `4788000` peak boost) keeps sustained dual-node runs at `50–70 °C` without tripping `tarski-fan-watchdog`'s `90 °C` thermal clamp (`1.44 GHz`).
+   - **Linux↔Linux links:** set `mtu 9000` and attach `rdma_rxe` via `tools/tarski-cluster.py tune-linux --mtu 9000 --rdma rxe --apply`. Keep `mtu 1500` when peering with macOS `bridge0`.
 
 ---
 
@@ -77,7 +89,15 @@ Microbenchmarking Mesa Borealis (`libvulkan_asahi.so`) on Tarski Linux `7.3.0` (
 1. **Kernel (`aurora.ko`):** admit multi-dispatch CDM command buffers containing in-encoder compute barriers without splitting into separate DRM kicks.
 2. **Mesa Borealis (`libvulkan_asahi.so`):** emit in-encoder AGX3 CDM barriers rather than flushing the command buffer on `vkCmdPipelineBarrier`, and fix the AGX3 binary packer's `exp2` rejection in `flash_attn_f32_f16_aligned` (currently requires `-fa 0` whenever `Vulkan0` is active).
 
-Until those two driver fixes land, Linux nodes achieve peak decode by running CPU (`RPC0`, `-t 9`, `performance` governor) while macOS/Metal4 peers run `MTL0`, or by using `Vulkan0` selectively for compute-heavy prefill (`361.15 tok/s` pp512 on `Qwen2.5-7B` Dual-GPU `Vulkan0/RPC0` with 100% greedy parity).
+**Update — Verified 8.3× Linux G18G Vulkan Breakthrough (`7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel`, Dec 17, 2026):**
+Deploying the Dec 17, 2026 `aurora.ko` kernel (`7.3.0-1-73-ARCH`) + `mesa-aurora` / `vulkan-aurora` `27.0.0-devel` (`libvulkan_aurora.so`, Vulkan `1.4.370`) on Node 2 unlocked **`fp16: dot2 | bf16: 1 | matrix cores: NV_coopmat2`** and **Flash Attention (`-fa 1`)** on Apple M6 G18G Linux Vulkan:
+
+| Linux G18G `Vulkan0` Driver Stack (`Qwen2.5-7B-Q4_K_M`) | Capabilities | `-fa 1` | `pp512` (tok/s) | `tg128` (tok/s) | vs Old Linux Vulkan |
+| --- | --- | :---: | ---: | ---: | --- |
+| `7.3.0-tarski-phase2-r1+` + `Mesa 26.3.0-devel` (Nov 26) | `fp16: 1`, `bf16: 0`, `matrix cores: none` | Crash (`exp2`) | `250.53 ± 0.65` | `3.22 ± 0.10` | baseline |
+| **`7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel` (Dec 17, over RDMA)** | **`fp16: dot2`, `bf16: 1`, `NV_coopmat2`** | **Pass** | **`338.54 ± 0.48`** | **`26.72 ± 0.03`** | **`+35%` pp / `8.3×` tg (`91%` of macOS Metal4 `29.34`!)** |
+
+*Note:* Testing `Mesa 27.0.0` `libvulkan_aurora.so` alone on the older Nov 26 `aurora.ko` returned `vk::Queue::submit: ErrorDeviceLost`, confirming that the 8.3× decode unlock requires the paired Dec 17 `aurora.ko` + `Mesa 27.0.0` stack. Default `aurora.ko` Vulkan heap budget is `50%` of RAM (`7.29 GiB` on a 16 GiB mini).
 
 ---
 
@@ -131,6 +151,20 @@ All tests run with Node 1 on Tarski Linux (`7.3.0`, `performance` governor `3.92
 | **`Qwen3-30B-A3B`** (MoE) | `17.28 GiB` | 2-node split (`ngl=20` / `ngl=30`) | `161.95` / **`228.08`** | **`34.72`** / `26.91` | Exceeds single-node 16 GiB RAM (`ngl=20` peak decode, `ngl=30` peak prefill; full 4-split & depth sweep in [`m6-distributed-benchmarks.md`](m6-distributed-benchmarks.md)) |
 | **`Qwen2.5-32B`** (Dense) | `18.48 GiB` | 2-node split | `40.39` | `5.24 ± 0.00` | Exceeds single-node 16 GiB RAM, coherent (`17×23=391`) |
 
+### Pure Linux ↔ Linux 40 Gbps USB4 + `rxe0` RoCEv2 RDMA Results (`MTU 9000` → `rxe0 MTU 4096`)
+
+Both Apple M6 Mac minis running Linux (`Node 1: 7.3.0-tarski-phase2-r1+` and `Node 2: 7.3.0-1-73-ARCH` + `Mesa 27.0.0-devel`, matched `3.924 / 2.940 GHz` `performance`, `tarski-fan-watchdog` active, Btrfs `[0,0,0,0,0]` on both nodes):
+
+| Model | Size | Linux↔Linux Topology & Transport | `pp512` (tok/s) | `tg128` (tok/s) | Highlights |
+| --- | ---: | --- | ---: | ---: | --- |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | `CPU \|\| CPU` P2P `-sm tensor` (**Pure TCP**, `MTU 9000`) | `36.29 ± 0.07` | `20.50 ± 0.02` | Baseline without RDMA |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RoCEv2 RDMA)** | **`112.86 ± 4.48`** | **`36.23 ± 0.93`** | **All-time record! `3.11×` pp / `+76.7%` tg vs TCP; beats Linux+macOS Metal4 (`36.12`)!** |
+| **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **Node 2 `Mesa 27.0` `Vulkan0` (`NV_coopmat2`, `-fa 1`, `rxe0`)** | **`338.54 ± 0.48`** | **`26.72 ± 0.03`** | **8.3× faster Linux Vulkan decode (`91%` of Metal4)!** |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RoCEv2 RDMA)** | **`137.26 ± 0.26`** | **`23.68 ± 0.71`** | **`conc=4`: `46.31 tok/s` (`13.88`/u — beats Linux+macOS `13.21`/u!)**, `conc=8`: `44.45` (`6.38`/u) @ `69.9 °C`; coherent |
+| **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | `Node 1 SME2 + Node 2 Vulkan0 (Mesa 27.0)` (`-sm layer ngl=12`, `rxe0`) | `154.48 ± 30.93` | `16.65 ± 0.08` | Fits inside `7.29 GiB` default Vulkan heap |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | **`CPU \|\| CPU` P2P `-sm tensor` (`rxe0` RoCEv2 RDMA)** | `18.67` *(N2 throttled)* | `11.16 ± 0.24` | Coherent (`17×20+17×3`); scales to `N` Linux nodes |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | `Node 1 SME2 + Node 2 Vulkan0 (Mesa 27.0)` (`split9`, `rxe0`) | **`69.62 ± 0.33`** | `4.31 ± 0.00` | Prefill **+18.4% faster** than macOS Metal4 `split9` (`58.81`) |
+
 ### 5-Engine All-Silicon Co-Execution (`Gemma 4 26B-A4B -sm tensor conc=4`)
 
 Simultaneously activating Node 1 CPU SME2 + Node 2 Metal4 GPU + Node 1 Dual-ANE (`/dev/accel/accel{0,1}`) + Node 1 G18G Vulkan (`vk_bw`) over 40 Gbps USB4:
@@ -153,8 +187,8 @@ cd llama.cpp
 git checkout fc23578
 git apply /path/to/tarski/patches/llama-cpp-tarski-distributed.patch
 
-# Linux node (CPU + Vulkan + RPC):
-cmake -B build -G Ninja -DGGML_RPC=ON -DGGML_VULKAN=ON -DGGML_CPU_KLEIDIAI=ON
+# Linux node (CPU + Vulkan + RPC + RDMA):
+cmake -B build -G Ninja -DGGML_RPC=ON -DGGML_RPC_RDMA=ON -DGGML_VULKAN=ON -DGGML_CPU_KLEIDIAI=ON
 cmake --build build --target llama-bench llama-cli llama-server ggml-rpc-server -j
 
 # macOS worker node (Metal4 + RPC):
@@ -189,8 +223,8 @@ python3 tools/tarski-cluster.py plan \
 # Dry-run to inspect actions:
 python3 tools/tarski-cluster.py tune-linux --iface thunderbolt0 --irq-cpus 5,6
 
-# Apply live on Linux nodes (add --forward for N >= 3 daisy chains; add --mtu 65520 for Linux<->Linux):
-sudo python3 tools/tarski-cluster.py tune-linux --iface thunderbolt0 --irq-cpus 5,6 --apply
+# Apply live on Linux nodes (add --forward for N >= 3 daisy chains; add --mtu 9000 --rdma rxe for Linux<->Linux RoCEv2):
+sudo python3 tools/tarski-cluster.py tune-linux --iface thunderbolt0 --irq-cpus 5,6 --mtu 9000 --rdma rxe --apply
 ```
 
 ### Step 4: Start One `ggml-rpc-server` Process per Node (Bound to Its Real USB4 IP!)

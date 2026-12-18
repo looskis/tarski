@@ -179,10 +179,11 @@ def generate_plan(args: argparse.Namespace) -> dict:
         "links": [asdict(l) for l in links],
         "linux_sysctl_tuning": [
             "for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > $p/scaling_governor; done",
+            "echo 3924000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq  # sustained thermal sweet spot",
             "sysctl -w net.ipv4.ip_forward=1",
             "sysctl -w net.core.busy_poll=50 net.core.busy_read=50 net.ipv4.tcp_low_latency=1",
             "sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216",
-            "ip link set dev thunderbolt0 mtu 65520  # Linux<->Linux only; keep 1500 for macOS bridge0",
+            "ip link set dev thunderbolt0 mtu 9000  # Linux<->Linux: unlocks rxe0 RoCEv2 MTU 4096 (69 us min RTT); keep 1500 for macOS bridge0",
         ],
         "static_routes": routes,
         "workers": worker_cmds,
@@ -267,7 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_tune = sub.add_parser("tune-linux", help="Print or apply Linux USB4 IRQ + low-latency sysctls")
     p_tune.add_argument("--iface", default="thunderbolt0")
     p_tune.add_argument("--irq-cpus", default="5,6", help="Comma-separated E-core IDs for USB4 NHI IRQs")
-    p_tune.add_argument("--mtu", type=int, default=0, help="Optional MTU (65520 for Linux<->Linux)")
+    p_tune.add_argument("--mtu", type=int, default=0, help="Optional MTU (9000 for Linux<->Linux rxe0 RoCEv2 MTU 4096)")
     p_tune.add_argument("--rdma", choices=("none", "rxe", "siw"), default="none")
     p_tune.add_argument("--forward", action="store_true", help="Enable IPv4 forwarding for N>=3 daisy chains")
     p_tune.add_argument("--apply", action="store_true", help="Execute commands (requires root)")
