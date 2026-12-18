@@ -7,6 +7,7 @@ Target model classes:
 - **Inkling 2** (e.g., `Inkling-2-Mini` 26.4B recurrent-loop MoE `16.27 GiB`)
 
 Companion artifacts in this repository:
+- Complete Phase 2 benchmark archive & achievements log: [`docs/m6-distributed-benchmarks.md`](m6-distributed-benchmarks.md)
 - Patch set (upstream `llama.cpp` base `fc23578`): [`patches/llama-cpp-tarski-distributed.patch`](../patches/llama-cpp-tarski-distributed.patch)
 - Cluster planner, memory checker & Linux USB4 tuner: [`tools/tarski-cluster.py`](../tools/tarski-cluster.py)
 - Unit tests: [`tools/tests/test_tarski_cluster.py`](../tools/tests/test_tarski_cluster.py)
@@ -115,7 +116,7 @@ All tests run with Node 1 on Tarski Linux (`7.3.0`, `performance` governor `3.92
 | **`Gemma 4 26B-A4B-it`** (MoE) | `15.77 GiB` | **Peak Hybrid P2P `-sm tensor`** | `159.57 ± 0.20` | **`27.63 ± 1.23`** | **Record!** `+9.2%` vs stock P2P (`25.31`); **`conc=4`: `46.39`** (`13.21`/u); **`conc=8`: `57.03 tok/s`** (`8.03`/u, `+43.2%` agg / `+53.0%` per-user @ `73.6 °C`) |
 | **`Gemma 4 31B-it`** (Dense) | `17.05 GiB` | `-sm layer` (`ngl=30`) | `36.99` | `5.36` | Exceeds single-node 16 GiB RAM |
 | **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | `core-rpc` (2-node specialized) | **`109.86 ± 1.68`** | **`19.24`** | `d=2048`: `16.92`; **5m22s soak PASS** (`18.98 ± 0.15` tg, `50.6 °C` steady, `0` errors) |
-| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | **NEW P2P `-sm tensor` (N-node!)** | `51.50` (`pp2048`: `46.18`) | **`17.38–17.60`** | Coherent (`17×23=391`, `Paris`); `conc=1` e2e `12.48` (beats `core-rpc` `10.62`); `conc=4` `~32.2 tok/s` (`8.05`/u) |
+| **`Inkling 2 Mini 26.4B`** (Loop MoE) | `16.27 GiB` | **NEW P2P `-sm tensor` (N-node!)** | `51.50` (`pp2048`: `46.18`) | **`17.38–17.60`** | Coherent (`17×23=391`, `Paris`); `conc=1` e2e `12.48` (`18.04`/u, beats `core-rpc` `10.62`); `conc=4` `11.93` e2e (`8.05`/u) |
 
 ### Scaling & Control Models + Live `world=3` N-Node Proof
 
@@ -127,7 +128,7 @@ All tests run with Node 1 on Tarski Linux (`7.3.0`, `performance` governor `3.92
 | **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | **Live `world=3` P2P `-sm tensor`** (`RPC0/RPC1/RPC2`) | `105.21 ± 1.05` | `5.80 ± 0.07` | Active 3-rank P2P communicator (`+56%` vs `3.72` fallback), coherent (`17×23=391`, `Paris`); ranks 1 & 2 shared Node 2's single DRAM bus |
 | **`Qwen2.5-7B`** (Dense) | `4.36 GiB` | Dual-GPU `Vulkan0/RPC0` | `361.15` | — | 100% exact greedy parity vs solo SME2 |
 | **`Qwen2.5-14B`** (Dense) | `8.37 GiB` | 2-node split / remote `MTL0` | `135.59` / `435.52` | `11.74` / `15.20` | 100% exact 64-token greedy parity vs solo SME2 |
-| **`Qwen3-30B-A3B`** (MoE) | `17.28 GiB` | 2-node split (`ngl=30` / `ngl=20`) | `228.08` (`pp2048`: `224.00`) | **`34.72 ± 0.63`** | Exceeds single-node 16 GiB RAM |
+| **`Qwen3-30B-A3B`** (MoE) | `17.28 GiB` | 2-node split (`ngl=20` / `ngl=30`) | `161.95` / **`228.08`** | **`34.72`** / `26.91` | Exceeds single-node 16 GiB RAM (`ngl=20` peak decode, `ngl=30` peak prefill; full 4-split & depth sweep in [`m6-distributed-benchmarks.md`](m6-distributed-benchmarks.md)) |
 | **`Qwen2.5-32B`** (Dense) | `18.48 GiB` | 2-node split | `40.39` | `5.24 ± 0.00` | Exceeds single-node 16 GiB RAM, coherent (`17×23=391`) |
 
 ### 5-Engine All-Silicon Co-Execution (`Gemma 4 26B-A4B -sm tensor conc=4`)

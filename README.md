@@ -22,13 +22,14 @@ The first command after cloning reports the pinned and latest stable Omarchy rel
 
 | Area | Current result |
 | --- | --- |
-| Native boot | One M6 Mac mini boots Linux from its internal SSD. Ethernet, SSH, a desktop, keyboard, and mouse have worked on this machine. |
-| CPU | All twelve cores completed individual and concurrent test workloads. |
-| GPU | Native Mesa passed offscreen rendering and integer compute checks. Hyprland also ran interactively with GPU composition in one session. GPU desktop startup after reboot still needs qualification. |
-| Neural Engine | Both M6 Neural Engine cores (`ane0` and `ane1`) execute Linux-owned firmware unprivileged via `/dev/ane0` and `/dev/ane1`, achieving `285.7 µs` median kernel latency (**12.1×** hot-path + PMC speedup), **4,429 steady-state calls/s** concurrent dual-engine throughput, simultaneous multi-program switching, and automatic reboot persistence alongside the desktop. See [M6 Dual-ANE Bring-Up & Optimization](docs/m6-dual-ane.md). |
-| Agents and voice | The intended interface is voice and text over the same persistent job. The public release currently contains the OS integration tools. |
+| Native boot | One M6 Mac mini boots Tarski Linux (`7.3.0-tarski-phase2-r1+`) autonomously from its internal SSD across unattended cold reboots (`36 s` to GPU-composed Hyprland desktop), with Btrfs `[0,0,0,0,0]` and `execmem-confine` verified. |
+| CPU | All twelve cores (`6 P+M @ 3.924 GHz`, `6 E @ 2.940 GHz`) passed a 300 s continuous soak (`Qwen2.5-3B` `52.1 tok/s`, `Qwen2.5-7B` `28.0 tok/s`, `<80 °C`, `tarski-fan-watchdog` active). |
+| GPU | Native Mesa Borealis Vulkan sustains **`124.6 GB/s`** DRAM bandwidth (`bad=0`) and up to `447.9 tok/s` `pp512` (`Qwen2.5-3B`), with cold-boot persistent Hyprland and the `34.1×` K1 compute barrier bottleneck root-caused. |
+| Neural Engine | Both M6 Neural Engine cores (`ane0` and `ane1`) execute Linux-owned firmware unprivileged, achieving `285.7 µs` median kernel latency (**12.1×** speedup), **4,429 steady-state calls/s** standalone and **4,264 calls/s** simultaneously alongside distributed LLM inference. See [M6 Dual-ANE Bring-Up & Optimization](docs/m6-dual-ane.md). |
+| 40 Gbps USB4 & Distributed Inference | Two 16 GiB M6 minis connected over 40 Gbps USB4 (`35.8 Gbps` RX, `70 µs` RTT, `>707 GB` with `0` errors) run >16 GiB models (`Gemma 4 26B-A4B` `27.63 tok/s` single / **`57.03 tok/s`** `conc=8`, `Inkling 2 Mini 26.4B` `19.24 tok/s` + first-ever N-node MoE P2P `-sm tensor`, `Qwen3-30B-A3B` `34.72 tok/s`, `Qwen2.5-32B`), beat solo Metal4 on `Qwen2.5-7B` (`36.12` vs `29.34 tok/s`), verify live `world=3` P2P AllReduce, and run all 5 silicon engines simultaneously. See [Distributed Inference Guide](docs/m6-usb4-distributed-inference.md) and [Complete Phase 2 Benchmarks](docs/m6-distributed-benchmarks.md). |
+| Agents and voice | The intended interface is voice and text over the same persistent job. The public release currently contains the OS integration and cluster tools. |
 
-See [M6 hardware results](docs/hardware-status.md) for what was measured. See [Development and updates](docs/development.md) to try a new Omarchy release, contribute a patch, or work on a Tarski feature.
+See [M6 hardware results](docs/hardware-status.md) and [Complete Phase 2 Benchmarks](docs/m6-distributed-benchmarks.md) for all measured results. See [Development and updates](docs/development.md) to try a new Omarchy release, contribute a patch, or work on a Tarski feature.
 
 ## Licensing
 
