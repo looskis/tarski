@@ -102,6 +102,29 @@ class TestTarskiCluster(unittest.TestCase):
         self.assertIn("-fa 0 -b 256 -ub 64", plan["coordinator_bench"])
         self.assertTrue(plan["memory_budget"]["fits"])
 
+    def test_vulkan_worker_enables_uma_cpu_add_and_gpu_mem_limit(self):
+        import argparse
+        args = argparse.Namespace(
+            nodes=2,
+            model_class="gemma4",
+            model_path="/models/gemma4.gguf",
+            model_gib=15.77,
+            usable_ram_gib=12.0,
+            bin_dir="/usr/local/bin",
+            worker_device="Vulkan0",
+            threads=9,
+            compute_cpus="0-4,7-11",
+            base_port=50052,
+            ctx=8192,
+            slots=16,
+            json=True,
+        )
+        plan = TC.generate_plan(args)
+        for w in plan["workers"]:
+            self.assertIn("TARSKI_RPC_UMA_CPU_ADD=1", w["command"])
+            self.assertIn("GGML_VK_MAX_NODES_PER_SUBMIT=2000", w["command"])
+        self.assertTrue(any("gpu_mem_limit_pct" in s for s in plan["linux_sysctl_tuning"]))
+
 
 if __name__ == "__main__":
     unittest.main()
