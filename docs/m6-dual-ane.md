@@ -63,6 +63,27 @@ This work builds directly on open-source Apple Silicon Linux engineering and exp
   4. **Live silicon proof of simultaneous dual-model H18G residency & zero-reload switching** (`W1` + `W2` at disjoint IOVAs `0x30000000` / `0x31000000`) on both engines via unprivileged `RETAIN_MEM` + `CALL_IO` + `FREE` ioctls on `/dev/ane{0,1}`.
   5. **Reboot-persistent desktop + dual-ANE integration** (`tarski-ane.service` cleanly ordered after `taint == 0` desktop pre-flight with clean `rmmod` teardown).
 
+## Reproducing the dual-engine check
+
+Use the compiled H18G program, its matching input and an independently computed reference. Each device receives the requested number of calls. For example, to request 800 calls in total, run
+
+```sh
+tarski-ane-bench dual /dev/ane0 /dev/ane1 "$PROGRAM" \
+    --in "$INPUT" --ref "$REFERENCE" --calls 400
+```
+
+The reference contains 256 FP16 values (512 bytes), optionally followed by zero padding to a whole number of FP16 values. Require a successful exit and `verified=1` on both device lines and the summary. Runs without a reference report `verified=0`. The check covers the matrix-vector program only. Full-model correctness and token throughput require separate inference tests.
+
+Both workers must finish retaining their programs before either starts its timed loop. The current tool reports three complementary measurements.
+
+| Field | Meaning |
+| --- | --- |
+| `combined_calls_per_sec` | Total calls divided by wall time from worker creation through both joins, including setup and cleanup. |
+| `resident_calls_per_sec` | Total calls divided by the interval from the first timed loop start through the last timed loop finish. This includes any requested output checks. |
+| `overlap_ms` | Time common to the two host-side loops. This measures concurrent demand. Device execution can occupy only part of that interval. |
+
+The [host test](../tools/tests/test_ane_bench.py) uses simulated device results to exercise the CLI, failure handling and verification. It can run with `python3 tools/tests/test_ane_bench.py` on a host with a C11 compiler and pthreads.
+
 ## Remaining Scope
 
 - Broader H18G compiler operator coverage beyond `256×256` FP16 matvec for general neural-network / LLM subgraph offload.
