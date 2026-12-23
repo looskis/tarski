@@ -85,6 +85,8 @@ impl CowDirBackend for BtrfsBackend {
         let status = std::process::Command::new("btrfs")
             .args(["subvolume", "create"])
             .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         match status {
             Ok(s) if s.success() => Ok(()),
@@ -96,12 +98,18 @@ impl CowDirBackend for BtrfsBackend {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        if dst.exists() {
+            self.delete_dir(dst)?;
+        }
         let mut cmd = std::process::Command::new("btrfs");
         cmd.args(["subvolume", "snapshot"]);
         if read_only {
             cmd.arg("-r");
         }
-        cmd.arg(src).arg(dst);
+        cmd.arg(src)
+            .arg(dst)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         match cmd.status() {
             Ok(s) if s.success() => Ok(()),
             _ => {
@@ -116,9 +124,19 @@ impl CowDirBackend for BtrfsBackend {
         if !path.exists() {
             return Ok(());
         }
+        // Clear read-only flag first so deleting RO snapshot subvolumes succeeds cleanly.
+        let _ = std::process::Command::new("btrfs")
+            .args(["property", "set", "-ts"])
+            .arg(path)
+            .args(["ro", "false"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         let status = std::process::Command::new("btrfs")
             .args(["subvolume", "delete"])
             .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if matches!(status, Ok(s) if s.success()) {
             return Ok(());
@@ -133,13 +151,15 @@ fn is_btrfs_path(path: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
-    rc == 0 && (stat.f_type as i64) == BTRFS_SUPER_MAGIC
+    #[allow(clippy::unnecessary_cast)]
+    let f_type = stat.f_type as u64;
+    rc == 0 && f_type == BTRFS_SUPER_MAGIC
 }
 
 #[cfg(target_os = "linux")]

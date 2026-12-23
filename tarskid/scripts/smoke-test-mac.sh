@@ -44,12 +44,12 @@ wait_sock() {
   return 1
 }
 
-echo "=== Tarski OS Stage 1 Live Mac Smoke Test ==="
+echo "=== Tarski OS Stage 1 + Stage 2 Live Mac Smoke Test ==="
 echo "Binaries: ${TARSKID} | ${TARSKI}"
 echo "Workdir:  ${TMP}"
 echo ""
 
-echo "[1/6] Bootstrapping Node 1 (Workstation) + Enrolling Node 2 (Worker) over mTLS 1.3..."
+echo "[1/7] Bootstrapping Node 1 (Workstation) + Enrolling Node 2 (Worker) over mTLS 1.3..."
 "${TARSKID}" init --data-dir "${TMP}/n1" --name mac-node-1 --listen 127.0.0.1:18420 --role workstation >/dev/null
 "${TARSKID}" run --data-dir "${TMP}/n1" >"${TMP}/n1.log" 2>&1 & P1=$!
 wait_sock "${TMP}/n1/tarskid.sock"
@@ -62,13 +62,13 @@ wait_sock "${TMP}/n2/tarskid.sock"
 sleep 2.4
 
 echo ""
-echo "[2/6] Live Cluster Status, Physics Telemetry & USB4 Fabric Plan:"
+echo "[2/7] Live Cluster Status, Physics Telemetry & USB4 Fabric Plan:"
 "${TARSKI}" --socket "${TMP}/n1/tarskid.sock" status
 echo ""
 "${TARSKI}" --socket "${TMP}/n1/tarskid.sock" fabric plan
 
 echo ""
-echo "[3/6] CAS Zero-Duplicate Import (${BLOB_MIB} MiB synthetic GGUF) + mTLS TCP Bulk Pull:"
+echo "[3/7] CAS Zero-Duplicate Import (${BLOB_MIB} MiB synthetic GGUF) + mTLS TCP Bulk Pull:"
 dd if=/dev/urandom of="${TMP}/synthetic-gemma.gguf" bs=1048576 count="${BLOB_MIB}" status=none
 "${TARSKI}" --socket "${TMP}/n1/tarskid.sock" cas import "${TMP}/synthetic-gemma.gguf" --slug gemma4-smoke.gguf
 sleep 0.3
@@ -79,7 +79,7 @@ cmp -s "${TMP}/synthetic-gemma.gguf" "${TMP}/n2/models/gemma4-smoke.gguf"
 echo "Byte-exact GGUF parity verified (cmp PASS)!"
 
 echo ""
-echo "[4/6] APFS CoW Workspace: Create -> Snapshot -> Sync -> FastCDC Delta Sync -> Merge -> Rollback:"
+echo "[4/7] APFS CoW Workspace: Create -> Snapshot -> Sync -> FastCDC Delta Sync -> Merge -> Rollback:"
 "${TARSKI}" --socket "${TMP}/n1/tarskid.sock" tenant create personal >/dev/null
 WS_ID="$("${TARSKI}" --socket "${TMP}/n1/tarskid.sock" ws create --tenant personal --name app --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["Workspace"]["id"])')"
 LIVE1="$("${TARSKI}" --socket "${TMP}/n1/tarskid.sock" ws path "${WS_ID}")"
@@ -114,13 +114,26 @@ echo "3-way LCA merge (auto-applies feature.rs, surfaces conflict on config.toml
 [[ ! -f "${LIVE1}/feature.rs" ]] && echo "Rollback to base snapshot verified!"
 
 echo ""
-echo "[5/6] Durable Voice + Text Job Ledger + Mid-Flight Revocation:"
+echo "[5/7] Stage 2 Sandboxed Execution Burst (Seatbelt) + Escape Block + Storm Scheduler:"
+"${TARSKI}" --socket "${TMP}/n1/tarskid.sock" sched
+"${TARSKI}" --socket "${TMP}/n1/tarskid.sock" exec run --tenant personal --ws "${WS_ID}" -- \
+  /bin/sh -c 'cat main.rs && echo built_in_sandbox > build.out && cat build.out'
+if "${TARSKI}" --socket "${TMP}/n1/tarskid.sock" exec run --tenant personal --ws "${WS_ID}" -- \
+  /bin/sh -c "echo escape > ${TMP}/escaped.txt" 2>/dev/null; then
+  echo "FAIL: Seatbelt allowed write outside workspace!" >&2
+  exit 1
+else
+  [[ ! -f "${TMP}/escaped.txt" ]] && echo "Seatbelt escape block PASS!"
+fi
+
+echo ""
+echo "[6/7] Durable Voice + Text Job Ledger + Mid-Flight Revocation:"
 JOB_ID="$("${TARSKI}" --socket "${TMP}/n1/tarskid.sock" job create --tenant personal --title "Mac Swarm Test" --prompt "Start via voice" --channel voice --json | python3 -c 'import sys,json; print(json.load(sys.stdin)["Job"]["id"])')"
 "${TARSKI}" --socket "${TMP}/n2/tarskid.sock" job amend "${JOB_ID}" --text "Amend via text on node 2" --channel text >/dev/null
 "${TARSKI}" --socket "${TMP}/n1/tarskid.sock" revoke --reason "smoke check"
 
 echo ""
-echo "[6/6] Full 2-Node Cold Restart Survival Check:"
+echo "[7/7] Full 2-Node Cold Restart Survival Check:"
 kill "${P1}" "${P2}"; wait "${P1}" "${P2}" 2>/dev/null || true; P1=""; P2=""
 "${TARSKID}" run --data-dir "${TMP}/n1" >"${TMP}/n1_re.log" 2>&1 & P1=$!
 "${TARSKID}" run --data-dir "${TMP}/n2" >"${TMP}/n2_re.log" 2>&1 & P2=$!
@@ -130,4 +143,4 @@ sleep 1.2
 "${TARSKI}" --socket "${TMP}/n2/tarskid.sock" cas list
 
 echo ""
-echo "=== ALL STAGE 1 CHECKS PASSED ON THIS MAC ==="
+echo "=== ALL STAGE 1 + STAGE 2 CHECKS PASSED ON THIS MAC ==="

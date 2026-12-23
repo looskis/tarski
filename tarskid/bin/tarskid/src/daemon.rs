@@ -11,6 +11,8 @@ use tarski_auth::ca::{
 use tarski_auth::token::hash_join_token;
 use tarski_auth::{ClusterCa, NodeIdentity, generate_join_token, parse_join_token};
 use tarski_cas::{CasBulkClient, CasBulkServer, CasError, CasStore};
+use tarski_exec::{ExecError, ExecRunner};
+use tarski_infer::{InferenceManager, OpenAiGateway};
 use tarski_meta::{MetaEngine, MetaError};
 use tarski_net::{
     EnrollHandler, EnrollReply, MeshTransport, NetError, PeerHandler, build_linux_tune_commands,
@@ -18,13 +20,14 @@ use tarski_net::{
 };
 use tarski_proto::{
     BlobManifest, CasBlobInfo, CasPullResult, ClusterId, ClusterStatus, Digest, EnrollRequest,
-    EnrollResponse, EnrollmentTokenRecord, JobEventKind, JobId, JobStatus, LocalRequest,
-    LocalResponse, MetaCommand, MetaResponse, ModelRecord, NodeId, NodeProfile, NodeRole,
-    NodeTelemetry, OsKind, PeerRpcRequest, PeerRpcResponse, RaftNodeInfo, RaftRole, SnapId,
-    TenantId, TenantRecord, WorkspaceId, WorkspaceManifest, WorkspaceMergeResult, WorkspaceRecord,
-    WorkspaceSnapRecord, WorkspaceSyncResult, WsApplySyncRequest, now_unix_ms, read_frame,
-    write_frame,
+    EnrollResponse, EnrollmentTokenRecord, ExecRequest, ExecResult, InferReply, InferRequest,
+    JobEventKind, JobId, JobStatus, LocalRequest, LocalResponse, MetaCommand, MetaResponse,
+    ModelRecord, NodeId, NodeProfile, NodeRole, NodeTelemetry, OsKind, PeerRpcRequest,
+    PeerRpcResponse, RaftNodeInfo, RaftRole, SnapId, TenantId, TenantRecord, WorkspaceId,
+    WorkspaceManifest, WorkspaceMergeResult, WorkspaceRecord, WorkspaceSnapRecord,
+    WorkspaceSyncResult, WsApplySyncRequest, now_unix_ms, read_frame, write_frame,
 };
+use tarski_sched::StormScheduler;
 use tarski_telemetry::{collect_local_telemetry, current_rss_kib};
 use tarski_ws::{WorkspaceEngine, WorkspaceError, diff_manifests, find_lca_snapshot};
 use thiserror::Error;
@@ -48,6 +51,8 @@ pub enum DaemonError {
     Cas(#[from] CasError),
     #[error("workspace error: {0}")]
     Workspace(#[from] WorkspaceError),
+    #[error("exec error: {0}")]
+    Exec(#[from] ExecError),
     #[error("wire error: {0}")]
     Wire(#[from] tarski_proto::WireError),
     #[error("invalid address '{0}': {1}")]
@@ -122,13 +127,15 @@ pub async fn join_cluster(
 
     let sans = extra_sans_for_addr(listen_addr);
     let csr_pem = create_node_csr(&identity, &sans)?;
+    let mut profile = NodeProfile::detect_local(role);
+    profile.cow_fs = tarski_ws::detect_backend(&data_dir.join("workspaces")).kind();
     let req = EnrollRequest {
         token: raw_token.to_string(),
         node_id: identity.node_id(),
         node_name: node_name.to_string(),
         ctrl_addr: listen_addr.to_string(),
         csr_pem,
-        profile: NodeProfile::detect_local(role),
+        profile,
     };
 
     let resp = enroll_with_leader(&parsed.leader_addr, parsed.cluster_id, req).await?;
@@ -154,11 +161,15 @@ struct DaemonState {
     cfg: NodeConfig,
     actual_addr: SocketAddr,
     cas_addr: SocketAddr,
+    http_addr: SocketAddr,
     meta: MetaEngine,
     mesh: MeshTransport,
     cas: CasStore,
     cas_client: CasBulkClient,
     ws: WorkspaceEngine,
+    sched: StormScheduler,
+    infer: InferenceManager,
+    exec: ExecRunner,
     telemetry: RwLock<HashMap<NodeId, NodeTelemetry>>,
     cached_rev_epoch: AtomicU64,
 }
@@ -261,6 +272,7 @@ impl DaemonState {
             Ok(s) => s,
             Err(_) => return,
         };
+        self.sched.on_local_telemetry(&sample);
         self.telemetry.write().await.insert(nid, sample.clone());
 
         for peer in self.all_peer_nodes() {
@@ -423,6 +435,149 @@ impl DaemonState {
                     Err(e) => PeerRpcResponse::Error(e.to_string()),
                 }
             }
+            PeerRpcRequest::RemoteExec(req) => match self.execute_locally(&req).await {
+                Ok(res) => PeerRpcResponse::ExecCompleted(Box::new(res)),
+                Err(e) => PeerRpcResponse::Error(e),
+            },
+            PeerRpcRequest::RemoteInfer(req) => match self.infer.infer(&req).await {
+                Ok(reply) => PeerRpcResponse::InferCompleted(Box::new(reply)),
+                Err(e) => PeerRpcResponse::Error(e.to_string()),
+            },
+        }
+    }
+
+    async fn execute_locally(&self, req: &ExecRequest) -> Result<ExecResult, String> {
+        let latest = self.telemetry.read().await.get(&self.cfg.node_id).cloned();
+        let _lease = self
+            .sched
+            .try_admit_exec(req.priority, req.memory_max_mib, latest.as_ref())
+            .map_err(|e| e.to_string())?;
+
+        let (workdir, ws_opt) = if let Some(ws_id) = req.workspace_id {
+            let ws = self
+                .meta
+                .reader()
+                .get_workspace(ws_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("workspace {ws_id} not found"))?;
+            let dir = self.ws.live_dir(ws.tenant_id, ws.id);
+            (dir, Some(ws))
+        } else {
+            let fallback = self.data_dir.join("exec_scratch").join(req.tenant_id.to_string());
+            std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
+            (fallback, None)
+        };
+
+        let mut res = self
+            .exec
+            .run(req, &workdir)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if let Some(ws) = ws_opt
+            && let Ok((snap, _)) = self.snapshot_ws_internal(&ws, "exec-output".into()).await
+        {
+            res.output_snap_id = Some(snap.snap_id);
+        }
+        Ok(res)
+    }
+
+    async fn route_infer(&self, req: &InferRequest) -> Result<InferReply, String> {
+        match self.infer.infer(req).await {
+            Ok(reply) => Ok(reply),
+            Err(tarski_infer::InferError::NoPoolForTier(_)) => {
+                // Transparently route across the mTLS mesh to a peer hosting the target tier.
+                for peer in self.all_peer_nodes() {
+                    if let Ok(PeerRpcResponse::InferCompleted(reply)) = self
+                        .mesh
+                        .call_peer(
+                            peer.node_id,
+                            &peer.ctrl_addr,
+                            PeerRpcRequest::RemoteInfer(Box::new(req.clone())),
+                        )
+                        .await
+                    {
+                        return Ok(*reply);
+                    }
+                }
+                Err(format!(
+                    "no resident inference pool in cluster for tier {:?}",
+                    req.tier
+                ))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn sync_ws_to_peer(
+        &self,
+        ws_id: WorkspaceId,
+        target_node: NodeId,
+    ) -> Result<WorkspaceSyncResult, String> {
+        let start = Instant::now();
+        let ws = self
+            .meta
+            .reader()
+            .get_workspace(ws_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("workspace {ws_id} not found"))?;
+        let peer_addr = self
+            .resolve_node_addr(target_node)
+            .ok_or_else(|| format!("target node {} not found", target_node.short()))?;
+
+        let (snap, manifest) = self.snapshot_ws_internal(&ws, "sync".into()).await?;
+        let changed_files = if let Some(pid) = snap.parent_snap_id
+            && let Ok(Some(psnap)) = self.meta.reader().get_snapshot(pid)
+            && let Ok(Some(pm)) = self.cas.get_ws_manifest(psnap.manifest_digest)
+        {
+            diff_manifests(&pm, &manifest).len() as u32
+        } else {
+            manifest.files.len() as u32
+        };
+
+        let total_files = manifest.files.len() as u32;
+        let total_bytes = manifest.total_bytes;
+
+        match self
+            .mesh
+            .call_peer(
+                target_node,
+                &peer_addr,
+                PeerRpcRequest::WsApplySync(Box::new(WsApplySyncRequest {
+                    workspace: ws,
+                    snap: snap.clone(),
+                    manifest,
+                    source_node: self.cfg.node_id,
+                    source_cas_addr: self.cas_addr.to_string(),
+                })),
+            )
+            .await
+        {
+            Ok(PeerRpcResponse::WsSyncApplied {
+                chunks_fetched,
+                chunks_skipped,
+                bytes_fetched,
+            }) => {
+                let elapsed = start.elapsed();
+                let secs = elapsed.as_secs_f64().max(0.000_1);
+                let throughput_mb_s = (bytes_fetched as f64) / (1024.0 * 1024.0) / secs;
+                Ok(WorkspaceSyncResult {
+                    workspace_id: ws_id,
+                    snap_id: snap.snap_id,
+                    target_node,
+                    total_files,
+                    changed_files,
+                    chunks_sent: chunks_fetched,
+                    chunks_skipped,
+                    bytes_sent: bytes_fetched,
+                    total_bytes,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    throughput_mb_s,
+                })
+            }
+            Ok(PeerRpcResponse::Error(e)) => Err(e),
+            Ok(other) => Err(format!("unexpected sync reply: {other:?}")),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -777,6 +932,7 @@ impl DaemonState {
                     cluster_id: self.cfg.cluster_id,
                     ctrl_addr: self.actual_addr.to_string(),
                     cas_addr: self.cas_addr.to_string(),
+                    http_addr: Some(self.http_addr.to_string()),
                     raft_state: format!("{:?}", metrics.state),
                     leader_id: metrics.current_leader,
                     current_term: metrics.current_term,
@@ -1174,78 +1330,9 @@ impl DaemonState {
                 LocalResponse::WorkspaceDiff(diff_manifests(&ma, &mb))
             }
             LocalRequest::WsSync { ws_id, target_node } => {
-                let start = Instant::now();
-                let ws = match self.meta.reader().get_workspace(ws_id) {
-                    Ok(Some(w)) => w,
-                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
-                    Err(e) => return LocalResponse::Error(e.to_string()),
-                };
-                let Some(peer_addr) = self.resolve_node_addr(target_node) else {
-                    return LocalResponse::Error(format!(
-                        "target node {} not found",
-                        target_node.short()
-                    ));
-                };
-
-                // Always snapshot latest `live/` state before syncing so peer gets exact current tree.
-                let (snap, manifest) = match self.snapshot_ws_internal(&ws, "sync".into()).await {
-                    Ok(pair) => pair,
-                    Err(e) => return LocalResponse::Error(e),
-                };
-
-                // Count changed files relative to parent snapshot for accurate reporting.
-                let changed_files = if let Some(pid) = snap.parent_snap_id
-                    && let Ok(Some(psnap)) = self.meta.reader().get_snapshot(pid)
-                    && let Ok(Some(pm)) = self.cas.get_ws_manifest(psnap.manifest_digest)
-                {
-                    diff_manifests(&pm, &manifest).len() as u32
-                } else {
-                    manifest.files.len() as u32
-                };
-
-                let total_files = manifest.files.len() as u32;
-                let total_bytes = manifest.total_bytes;
-
-                match self
-                    .mesh
-                    .call_peer(
-                        target_node,
-                        &peer_addr,
-                        PeerRpcRequest::WsApplySync(Box::new(WsApplySyncRequest {
-                            workspace: ws,
-                            snap: snap.clone(),
-                            manifest,
-                            source_node: self.cfg.node_id,
-                            source_cas_addr: self.cas_addr.to_string(),
-                        })),
-                    )
-                    .await
-                {
-                    Ok(PeerRpcResponse::WsSyncApplied {
-                        chunks_fetched,
-                        chunks_skipped,
-                        bytes_fetched,
-                    }) => {
-                        let elapsed = start.elapsed();
-                        let secs = elapsed.as_secs_f64().max(0.000_1);
-                        let throughput_mb_s = (bytes_fetched as f64) / (1024.0 * 1024.0) / secs;
-                        LocalResponse::WorkspaceSynced(WorkspaceSyncResult {
-                            workspace_id: ws_id,
-                            snap_id: snap.snap_id,
-                            target_node,
-                            total_files,
-                            changed_files,
-                            chunks_sent: chunks_fetched,
-                            chunks_skipped,
-                            bytes_sent: bytes_fetched,
-                            total_bytes,
-                            elapsed_ms: elapsed.as_millis() as u64,
-                            throughput_mb_s,
-                        })
-                    }
-                    Ok(PeerRpcResponse::Error(e)) => LocalResponse::Error(e),
-                    Ok(other) => LocalResponse::Error(format!("unexpected sync reply: {other:?}")),
-                    Err(e) => LocalResponse::Error(e.to_string()),
+                match self.sync_ws_to_peer(ws_id, target_node).await {
+                    Ok(res) => LocalResponse::WorkspaceSynced(res),
+                    Err(e) => LocalResponse::Error(e),
                 }
             }
             LocalRequest::WsMerge { src_ws, dst_ws } => {
@@ -1363,6 +1450,85 @@ impl DaemonState {
                     Err(e) => LocalResponse::Error(e),
                 }
             }
+
+            // --- Stage 2: Elastic Inference, Sandboxed Exec & Storm Scheduler ---
+            LocalRequest::InferStartPool(spec) => match self.infer.start_pool(*spec).await {
+                Ok(status) => {
+                    let tiers = self.infer.active_tiers().await;
+                    self.sched.set_active_infer_pools(&tiers);
+                    self.sched
+                        .sync_governor_for_inference(self.infer.has_distributed_pool().await);
+                    LocalResponse::InferPool(status)
+                }
+                Err(e) => LocalResponse::Error(e.to_string()),
+            },
+            LocalRequest::InferStopPool { pool_id } => match self.infer.stop_pool(&pool_id).await {
+                Ok(()) => {
+                    let tiers = self.infer.active_tiers().await;
+                    self.sched.set_active_infer_pools(&tiers);
+                    self.sched
+                        .sync_governor_for_inference(self.infer.has_distributed_pool().await);
+                    LocalResponse::Ok
+                }
+                Err(e) => LocalResponse::Error(e.to_string()),
+            },
+            LocalRequest::InferListPools => {
+                LocalResponse::InferPools(self.infer.list_pools().await)
+            }
+            LocalRequest::InferAsk(req) => match self.route_infer(&req).await {
+                Ok(reply) => LocalResponse::InferReplied(Box::new(reply)),
+                Err(e) => LocalResponse::Error(e),
+            },
+            LocalRequest::ExecRun { req, target_node } => {
+                let nodes = self.meta.reader().list_nodes().unwrap_or_default();
+                let tel = self.telemetry.read().await.clone();
+                let chosen = self
+                    .sched
+                    .pick_exec_node(&nodes, &tel, req.priority, req.sandbox, target_node)
+                    .unwrap_or(self.cfg.node_id);
+
+                if chosen == self.cfg.node_id {
+                    match self.execute_locally(&req).await {
+                        Ok(res) => LocalResponse::ExecCompleted(Box::new(res)),
+                        Err(e) => LocalResponse::Error(e),
+                    }
+                } else {
+                    // Cross-node burst: automatically FastCDC-delta-sync CoW workspace to peer first!
+                    if let Some(ws_id) = req.workspace_id
+                        && let Err(e) = self.sync_ws_to_peer(ws_id, chosen).await
+                    {
+                        return LocalResponse::Error(format!(
+                            "pre-exec workspace sync to {} failed: {e}",
+                            chosen.short()
+                        ));
+                    }
+                    let Some(peer_addr) = self.resolve_node_addr(chosen) else {
+                        return LocalResponse::Error(format!(
+                            "selected exec peer {} address unknown",
+                            chosen.short()
+                        ));
+                    };
+                    match self
+                        .mesh
+                        .call_peer(chosen, &peer_addr, PeerRpcRequest::RemoteExec(req))
+                        .await
+                    {
+                        Ok(PeerRpcResponse::ExecCompleted(res)) => {
+                            LocalResponse::ExecCompleted(res)
+                        }
+                        Ok(PeerRpcResponse::Error(e)) => LocalResponse::Error(e),
+                        Ok(other) => {
+                            LocalResponse::Error(format!("unexpected remote exec reply: {other:?}"))
+                        }
+                        Err(e) => LocalResponse::Error(e.to_string()),
+                    }
+                }
+            }
+            LocalRequest::SchedStatus => {
+                let nodes = self.meta.reader().list_nodes().unwrap_or_default();
+                let tel = self.telemetry.read().await.clone();
+                LocalResponse::SchedSnapshot(self.sched.cluster_snapshot(&nodes, &tel))
+            }
         }
     }
 }
@@ -1371,6 +1537,7 @@ impl DaemonState {
 pub struct DaemonHandle {
     state: Arc<DaemonState>,
     cas_server: CasBulkServer,
+    http_gateway: OpenAiGateway,
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -1405,8 +1572,34 @@ impl DaemonHandle {
         let cas = CasStore::open(data_dir)?;
         let cas_client = CasBulkClient::new(&ca_pem, &node_pem, identity.key_pem())?;
         let ws = WorkspaceEngine::open(data_dir)?;
+        let sched = StormScheduler::new(cfg.node_id, cfg.node_name.clone());
+        let infer = InferenceManager::new(cas.models_dir().to_path_buf());
+        let exec = ExecRunner::new(cfg.node_id, data_dir)?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Start OpenAI-compatible HTTP gateway (prefer 127.0.0.1:8080 when ctrl is :7420, else ephemeral).
+        let preferred_http: SocketAddr = if actual_addr.port() == 7420 {
+            "127.0.0.1:8080".parse().unwrap()
+        } else {
+            SocketAddr::new(
+                "127.0.0.1".parse().unwrap(),
+                actual_addr.port().saturating_add(2),
+            )
+        };
+        let http_gateway =
+            match OpenAiGateway::start(preferred_http, infer.clone(), shutdown_rx.clone()).await {
+                Ok(gw) => gw,
+                Err(_) => {
+                    OpenAiGateway::start(
+                        "127.0.0.1:0".parse().unwrap(),
+                        infer.clone(),
+                        shutdown_rx.clone(),
+                    )
+                    .await?
+                }
+            };
+        let http_addr = http_gateway.local_addr();
 
         // Bind dedicated TCP+TLS 1.3 `tarski-cas/1` bulk server on `ctrl_port + 1` (fallback `:0`).
         let preferred_cas_addr =
@@ -1451,6 +1644,7 @@ impl DaemonHandle {
             if !already_bootstrapped {
                 let mut profile = NodeProfile::detect_local(cfg.role);
                 profile.cow_fs = ws.backend_kind();
+                profile.sandbox_tiers = exec.supported_tiers();
                 let self_info = RaftNodeInfo {
                     node_id: cfg.node_id,
                     name: cfg.node_name.clone(),
@@ -1482,11 +1676,15 @@ impl DaemonHandle {
             cfg,
             actual_addr,
             cas_addr,
+            http_addr,
             meta,
             mesh: mesh.clone(),
             cas,
             cas_client,
             ws,
+            sched,
+            infer,
+            exec,
             telemetry: RwLock::new(init_map),
             cached_rev_epoch: AtomicU64::new(initial_rev),
         });
@@ -1579,6 +1777,7 @@ impl DaemonHandle {
             cluster = %state.cfg.cluster_id.short(),
             ctrl = %actual_addr,
             cas = %cas_addr,
+            http = %http_addr,
             cow = ?state.ws.backend_kind(),
             socket = %socket_path.display(),
             "tarskid started"
@@ -1587,6 +1786,7 @@ impl DaemonHandle {
         Ok(Self {
             state,
             cas_server,
+            http_gateway,
             socket_path,
             shutdown_tx,
             tasks: vec![quic_task, tel_task, unix_task],
@@ -1609,6 +1809,10 @@ impl DaemonHandle {
         self.state.cas_addr
     }
 
+    pub fn http_addr(&self) -> SocketAddr {
+        self.state.http_addr
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -1626,18 +1830,21 @@ impl DaemonHandle {
         self.state.handle_local_request(req).await
     }
 
-    /// Cleanly stop OpenRaft, QUIC, CAS TCP server, telemetry, and Unix socket.
+    /// Cleanly stop inference workers, OpenRaft, QUIC, CAS TCP server, HTTP gateway, and Unix socket.
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         let Self {
             state,
             cas_server,
+            http_gateway,
             socket_path,
             shutdown_tx,
             tasks,
         } = self;
         let _ = shutdown_tx.send(true);
+        state.infer.shutdown_all().await;
         state.mesh.close_and_drain().await;
         cas_server.stop().await;
+        http_gateway.stop().await;
         state.meta.shutdown().await?;
         for t in tasks {
             let _ = tokio::time::timeout(Duration::from_secs(2), t).await;

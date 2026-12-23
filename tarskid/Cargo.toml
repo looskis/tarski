@@ -7,6 +7,9 @@ members = [
     "crates/tarski-telemetry",
     "crates/tarski-cas",
     "crates/tarski-ws",
+    "crates/tarski-sched",
+    "crates/tarski-infer",
+    "crates/tarski-exec",
     "crates/tarski-net",
     "bin/tarskid",
     "bin/tarski",
@@ -49,4 +52,7 @@ tarski-meta = { path = "crates/tarski-meta" }
 tarski-telemetry = { path = "crates/tarski-telemetry" }
 tarski-cas = { path = "crates/tarski-cas" }
 tarski-ws = { path = "crates/tarski-ws" }
+tarski-sched = { path = "crates/tarski-sched" }
+tarski-infer = { path = "crates/tarski-infer" }
+tarski-exec = { path = "crates/tarski-exec" }
 tarski-net = { path = "crates/tarski-net" }

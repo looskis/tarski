@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use tarski_proto::{
-    JobChannel, JobId, LocalRequest, LocalResponse, NodeId, OsKind, RaftRole, SnapId, TenantId,
-    WorkspaceId, read_frame, write_frame,
+    ChatMessage, ExecRequest, InferBackendKind, InferPoolSpec, InferRequest, InferTier, JobChannel,
+    JobId, LocalRequest, LocalResponse, ModelArchProfile, NodeId, OsKind, PriorityClass, RaftRole,
+    SandboxTier, SnapId, TenantId, WorkspaceId, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 
@@ -58,6 +59,99 @@ impl From<PeerOsArg> for OsKind {
     }
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum TierArg {
+    Instant,
+    SwarmBatch,
+    HeavyReason,
+}
+
+impl From<TierArg> for InferTier {
+    fn from(t: TierArg) -> Self {
+        match t {
+            TierArg::Instant => InferTier::Instant,
+            TierArg::SwarmBatch => InferTier::SwarmBatch,
+            TierArg::HeavyReason => InferTier::HeavyReason,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum PriorityArg {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+impl From<PriorityArg> for PriorityClass {
+    fn from(p: PriorityArg) -> Self {
+        match p {
+            PriorityArg::P0 => PriorityClass::P0Interactive,
+            PriorityArg::P1 => PriorityClass::P1ForegroundAgent,
+            PriorityArg::P2 => PriorityClass::P2SwarmBatch,
+            PriorityArg::P3 => PriorityClass::P3Background,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ArchProfileArg {
+    Gemma4,
+    Inkling2,
+    Qwen,
+    Generic,
+}
+
+impl From<ArchProfileArg> for ModelArchProfile {
+    fn from(a: ArchProfileArg) -> Self {
+        match a {
+            ArchProfileArg::Gemma4 => ModelArchProfile::Gemma4,
+            ArchProfileArg::Inkling2 => ModelArchProfile::Inkling2,
+            ArchProfileArg::Qwen => ModelArchProfile::Qwen,
+            ArchProfileArg::Generic => ModelArchProfile::Generic,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum InferBackendArg {
+    Local,
+    VulkanLayer,
+    CpuTensor,
+    Metal,
+    Mlx,
+    External,
+}
+
+impl From<InferBackendArg> for InferBackendKind {
+    fn from(b: InferBackendArg) -> Self {
+        match b {
+            InferBackendArg::Local => InferBackendKind::LlamaCppLocal,
+            InferBackendArg::VulkanLayer => InferBackendKind::LlamaCppDistributedVulkanLayer,
+            InferBackendArg::CpuTensor => InferBackendKind::LlamaCppDistributedCpuTensor,
+            InferBackendArg::Metal => InferBackendKind::LlamaCppDistributedMetal,
+            InferBackendArg::Mlx => InferBackendKind::MlxMacOs,
+            InferBackendArg::External => InferBackendKind::ExternalHttp,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum SandboxArg {
+    TierA,
+    TierB,
+}
+
+impl From<SandboxArg> for SandboxTier {
+    fn from(s: SandboxArg) -> Self {
+        match s {
+            SandboxArg::TierA => SandboxTier::TierA,
+            SandboxArg::TierB => SandboxTier::TierB,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "tarski", about = "Tarski OS cluster, CAS, CoW workspace & swarm CLI")]
 struct Cli {
@@ -101,6 +195,18 @@ enum Command {
         #[command(subcommand)]
         sub: WsCmd,
     },
+    /// Multi-tenant elastic inference plane (capability tiers, KV slot isolation, OpenAI `/v1`).
+    Infer {
+        #[command(subcommand)]
+        sub: InferCmd,
+    },
+    /// Sandboxed tool execution (Linux Landlock+cgroups, macOS Seatbelt, cross-node burst).
+    Exec {
+        #[command(subcommand)]
+        sub: ExecCmd,
+    },
+    /// Physics-aware storm backpressure and coupled DRAM-bandwidth scheduler status.
+    Sched,
     /// Multi-tenant quota management.
     Tenant {
         #[command(subcommand)]
@@ -229,6 +335,77 @@ enum WsCmd {
     Rollback {
         ws_id: WorkspaceId,
         snap_id: SnapId,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum InferCmd {
+    /// Start or attach a resident multi-tenant inference pool.
+    Start {
+        #[arg(long)]
+        pool_id: String,
+        #[arg(long, value_enum, default_value = "instant")]
+        tier: TierArg,
+        #[arg(long)]
+        model: String,
+        #[arg(long, value_enum, default_value = "gemma4")]
+        arch: ArchProfileArg,
+        #[arg(long, value_enum, default_value = "local")]
+        backend: InferBackendArg,
+        #[arg(long, default_value_t = 4)]
+        slots: u32,
+        #[arg(long, default_value_t = 4096)]
+        ctx: u32,
+        #[arg(long)]
+        endpoint_url: Option<String>,
+        #[arg(long)]
+        model_path: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        rpc: Vec<String>,
+    },
+    /// Stop a resident inference pool and reclaim its GPU VRAM.
+    Stop { pool_id: String },
+    /// List active resident inference pools and KV slot erase counters.
+    List,
+    /// Send a prompt through capability-tier routing & tenant-isolated KV slots.
+    Ask {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long, value_enum, default_value = "instant")]
+        tier: TierArg,
+        #[arg(long, value_enum, default_value = "p1")]
+        priority: PriorityArg,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: u32,
+        prompt: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExecCmd {
+    /// Run a command inside a Tier A (Landlock/cgroups/Seatbelt) or Tier B (KVM) sandbox.
+    Run {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        ws: Option<WorkspaceId>,
+        /// Target peer node name or NodeId (omit for automatic physics-aware placement).
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, value_enum, default_value = "tier-a")]
+        sandbox: SandboxArg,
+        #[arg(long, value_enum, default_value = "p1")]
+        priority: PriorityArg,
+        #[arg(long, value_delimiter = ',')]
+        egress: Vec<String>,
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+        #[arg(long, default_value_t = 1024)]
+        mem_mib: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 }
 
@@ -444,6 +621,91 @@ async fn run(cli: Cli) -> Result<(), String> {
             WsCmd::Merge { src_ws, dst_ws } => LocalRequest::WsMerge { src_ws, dst_ws },
             WsCmd::Rollback { ws_id, snap_id } => LocalRequest::WsRollback { ws_id, snap_id },
         },
+        Command::Infer { sub } => match sub {
+            InferCmd::Start {
+                pool_id,
+                tier,
+                model,
+                arch,
+                backend,
+                slots,
+                ctx,
+                endpoint_url,
+                model_path,
+                rpc,
+            } => LocalRequest::InferStartPool(Box::new(InferPoolSpec {
+                pool_id,
+                tier: tier.into(),
+                model_slug: model,
+                arch: arch.into(),
+                backend: backend.into(),
+                slots,
+                ctx_size: ctx,
+                endpoint_url,
+                rpc_endpoints: rpc,
+                model_path,
+            })),
+            InferCmd::Stop { pool_id } => LocalRequest::InferStopPool { pool_id },
+            InferCmd::List => LocalRequest::InferListPools,
+            InferCmd::Ask {
+                tenant,
+                tier,
+                priority,
+                model,
+                max_tokens,
+                prompt,
+            } => {
+                let tenant_id = resolve_tenant_id(&cli.socket, &tenant).await?;
+                LocalRequest::InferAsk(Box::new(InferRequest {
+                    tenant_id,
+                    job_id: None,
+                    tier: tier.into(),
+                    priority: priority.into(),
+                    model_hint: model,
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: prompt,
+                    }],
+                    max_tokens,
+                    temperature_tenths: None,
+                }))
+            }
+        },
+        Command::Exec { sub } => match sub {
+            ExecCmd::Run {
+                tenant,
+                ws,
+                node,
+                sandbox,
+                priority,
+                egress,
+                timeout_secs,
+                mem_mib,
+                command,
+            } => {
+                let tenant_id = resolve_tenant_id(&cli.socket, &tenant).await?;
+                let target_node = match node {
+                    Some(n) => Some(resolve_node_id(&cli.socket, &n).await?),
+                    None => None,
+                };
+                LocalRequest::ExecRun {
+                    req: Box::new(ExecRequest {
+                        tenant_id,
+                        job_id: None,
+                        workspace_id: ws,
+                        command,
+                        sandbox: sandbox.into(),
+                        priority: priority.into(),
+                        egress_allow: egress,
+                        timeout_secs,
+                        memory_max_mib: mem_mib,
+                        env: Vec::new(),
+                    }),
+                    target_node,
+                }
+            }
+        },
+        Command::Sched => LocalRequest::SchedStatus,
         Command::Tenant { sub } => match sub {
             TenantCmd::Create {
                 name,
@@ -512,7 +774,12 @@ async fn run(cli: Cli) -> Result<(), String> {
         LocalResponse::Status(s) => {
             println!("Node:       {} ({})", s.node_name, s.node_id.short());
             println!("Cluster:    {}", s.cluster_id.short());
-            println!("Endpoints:  ctrl={} | cas={}", s.ctrl_addr, s.cas_addr);
+            println!(
+                "Endpoints:  ctrl={} | cas={} | openai=http://{}",
+                s.ctrl_addr,
+                s.cas_addr,
+                s.http_addr.as_deref().unwrap_or("-")
+            );
             println!(
                 "Raft:       {} | term={} | applied={:?} | leader={}",
                 s.raft_state,
@@ -799,6 +1066,88 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         LocalResponse::Revoked { rev_epoch } => {
             println!("Revoked active capability tokens; new cluster rev_epoch={rev_epoch}");
+        }
+        LocalResponse::InferPool(p) => {
+            println!(
+                "Pool {} | tier={:?} | model={} | running={} | url={} | slots={}/{} | kv_erases={}",
+                p.spec.pool_id,
+                p.spec.tier,
+                p.spec.model_slug,
+                p.running,
+                p.endpoint_url,
+                p.active_slots,
+                p.spec.slots,
+                p.kv_erases_performed
+            );
+        }
+        LocalResponse::InferPools(list) => {
+            if list.is_empty() {
+                println!("(no resident inference pools)");
+            }
+            for p in list {
+                println!(
+                    "{}  tier={:?}  model={}  running={}  url={}  reqs={}  kv_erases={}",
+                    p.spec.pool_id,
+                    p.spec.tier,
+                    p.spec.model_slug,
+                    p.running,
+                    p.endpoint_url,
+                    p.total_requests,
+                    p.kv_erases_performed
+                );
+            }
+        }
+        LocalResponse::InferReplied(r) => {
+            println!(
+                "[pool={} model={} {}ms {:.1}tok/s kv_erased={}]",
+                r.pool_id,
+                r.model,
+                r.elapsed_ms,
+                r.tok_per_sec,
+                r.slot_erased_for_tenant_isolation
+            );
+            println!("{}", r.content);
+        }
+        LocalResponse::ExecCompleted(r) => {
+            println!(
+                "[node={} sandbox={} exit={} {}ms timed_out={} snap={}]",
+                r.executed_on.short(),
+                r.sandbox_used,
+                r.exit_code,
+                r.elapsed_ms,
+                r.timed_out,
+                r.output_snap_id
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".into())
+            );
+            if !r.stdout.is_empty() {
+                print!("{}", r.stdout);
+            }
+            if !r.stderr.is_empty() {
+                eprint!("{}", r.stderr);
+            }
+            if r.exit_code != 0 {
+                return Err(format!("sandboxed command exited with status {}", r.exit_code));
+            }
+        }
+        LocalResponse::SchedSnapshot(snaps) => {
+            println!("Cluster Storm Scheduler & Coupled DRAM-BW Snapshot:");
+            for s in snaps {
+                println!(
+                    "  - {} ({}) [{:?}] schedulable={} | DRAM_BW={}/{} | RAM_avail={}MiB | VRAM={}MiB | exec={} infer={} frozen={}",
+                    s.node_name,
+                    s.node_id.short(),
+                    s.storm_state,
+                    s.schedulable,
+                    s.dram_bw_used,
+                    s.dram_bw_budget,
+                    s.mem_avail_mib,
+                    s.vram_budget_mib,
+                    s.active_exec_jobs,
+                    s.active_infer_pools,
+                    s.frozen_batch_cgroups
+                );
+            }
         }
         LocalResponse::Error(e) => return Err(e),
     }

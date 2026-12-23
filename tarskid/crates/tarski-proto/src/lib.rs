@@ -1,4 +1,5 @@
 pub mod capability;
+pub mod compute;
 pub mod ids;
 pub mod meta;
 pub mod storage;
@@ -8,6 +9,10 @@ pub mod wire;
 pub use capability::{
     CapabilityClaims, CapabilityError, ExecGrant, InferGrant, InferTier, SandboxTier,
     SignedCapabilityToken, WorkspaceGrant, WorkspaceMode,
+};
+pub use compute::{
+    ChatMessage, ExecRequest, ExecResult, InferBackendKind, InferPoolSpec, InferPoolStatus,
+    InferReply, InferRequest, ModelArchProfile, NodeScheduleSnapshot, PriorityClass,
 };
 pub use ids::{ClusterId, Digest, IdError, JobId, NodeId, SnapId, TenantId, WorkspaceId};
 pub use meta::{

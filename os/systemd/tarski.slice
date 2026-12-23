@@ -1,0 +1,9 @@
+[Unit]
+Description=Tarski OS Multi-Tenant Agent Execution & Swarm Slice
+Before=slices.target
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes

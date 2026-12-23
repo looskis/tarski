@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::compute::{
+    ExecRequest, ExecResult, InferPoolSpec, InferPoolStatus, InferReply, InferRequest,
+    NodeScheduleSnapshot,
+};
 use crate::ids::{ClusterId, Digest, JobId, NodeId, SnapId, TenantId, WorkspaceId};
 use crate::meta::{
     JobChannel, JobRecord, MetaCommand, MetaResponse, NodeProfile, OsKind, RaftNodeInfo, RaftRole,
@@ -139,6 +143,10 @@ pub enum PeerRpcRequest {
     },
     /// Instruct a peer to pull missing FastCDC chunks over `tarski-cas/1` and hydrate a CoW snapshot.
     WsApplySync(Box<WsApplySyncRequest>),
+    /// Execute a sandboxed tool command on a remote peer (`tarski-execd`).
+    RemoteExec(Box<ExecRequest>),
+    /// Route an inference request to a remote peer hosting the target capability tier.
+    RemoteInfer(Box<InferRequest>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +170,8 @@ pub enum PeerRpcResponse {
         chunks_skipped: u32,
         bytes_fetched: u64,
     },
+    ExecCompleted(Box<ExecResult>),
+    InferCompleted(Box<InferReply>),
     Error(String),
 }
 
@@ -172,6 +182,7 @@ pub struct ClusterStatus {
     pub cluster_id: ClusterId,
     pub ctrl_addr: String,
     pub cas_addr: String,
+    pub http_addr: Option<String>,
     pub raft_state: String,
     pub leader_id: Option<NodeId>,
     pub current_term: u64,
@@ -287,6 +298,18 @@ pub enum LocalRequest {
         ws_id: WorkspaceId,
         snap_id: SnapId,
     },
+    // --- Stage 2: Elastic Inference, Sandboxed Exec & Storm Scheduler ---
+    InferStartPool(Box<InferPoolSpec>),
+    InferStopPool {
+        pool_id: String,
+    },
+    InferListPools,
+    InferAsk(Box<InferRequest>),
+    ExecRun {
+        req: Box<ExecRequest>,
+        target_node: Option<NodeId>,
+    },
+    SchedStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +346,11 @@ pub enum LocalResponse {
     WorkspaceDiff(Vec<WorkspaceDiffEntry>),
     WorkspaceSynced(WorkspaceSyncResult),
     WorkspaceMerged(WorkspaceMergeResult),
+    InferPool(InferPoolStatus),
+    InferPools(Vec<InferPoolStatus>),
+    InferReplied(Box<InferReply>),
+    ExecCompleted(Box<ExecResult>),
+    SchedSnapshot(Vec<NodeScheduleSnapshot>),
     Error(String),
 }
 

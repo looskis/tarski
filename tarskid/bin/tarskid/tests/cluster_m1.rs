@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use tarski_auth::{ClusterCa, NodeIdentity};
 use tarski_auth::ca::DEFAULT_NODE_CERT_TTL_HOURS;
 use tarski_proto::{
-    JobChannel, LocalRequest, LocalResponse, NodeRole, PeerRpcRequest, RaftRole, read_frame,
-    write_frame,
+    ChatMessage, ExecRequest, InferBackendKind, InferPoolSpec, InferRequest, InferTier, JobChannel,
+    LocalRequest, LocalResponse, ModelArchProfile, NodeRole, PeerRpcRequest, PriorityClass,
+    RaftRole, SandboxTier, read_frame, write_frame,
 };
 use tarskid::{DaemonHandle, init_cluster, join_cluster};
 use tokio::net::UnixStream;
@@ -619,6 +620,237 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
     assert!(!live1.join("agent_helper.rs").exists());
     assert_eq!(std::fs::read(live1.join("shared.toml")).unwrap(), b"ver = 1\n");
 
+    d2.shutdown().await.unwrap();
+    d1.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_node_stage2_cross_node_sandboxed_exec_and_multitenant_infer_routing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let addr1 = reserve_free_udp_addr();
+    let addr2 = reserve_free_udp_addr();
+
+    init_cluster(dir1.path(), "m6-workstation", &addr1, NodeRole::Workstation).unwrap();
+    let d1 = DaemonHandle::start(dir1.path(), None).await.unwrap();
+    assert_eq!(
+        d1.meta().wait_for_leader(Duration::from_secs(5)).await,
+        Some(d1.node_id())
+    );
+
+    let tok = match d1
+        .local_call(LocalRequest::MintJoinToken {
+            role: RaftRole::Voter,
+            ttl_secs: 300,
+        })
+        .await
+    {
+        LocalResponse::JoinToken { token, .. } => token,
+        other => panic!("expected JoinToken, got {other:?}"),
+    };
+    join_cluster(dir2.path(), "m6-worker", &addr2, &tok, NodeRole::Worker)
+        .await
+        .unwrap();
+    let d2 = DaemonHandle::start(dir2.path(), None).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            matches!(
+                d1.local_call(LocalRequest::Status).await,
+                LocalResponse::Status(s) if s.voters.len() == 2
+            )
+        })
+        .await
+    );
+
+    // Create two isolated tenants.
+    let tenant_a = match d1
+        .local_call(LocalRequest::CreateTenant {
+            name: "tenant-a".into(),
+            quota_vram_mib: 12288,
+            quota_storage_gib: 100,
+            priority_weight: 10,
+        })
+        .await
+    {
+        LocalResponse::Tenant(t) => t,
+        other => panic!("expected Tenant A, got {other:?}"),
+    };
+    let tenant_b = match d1
+        .local_call(LocalRequest::CreateTenant {
+            name: "tenant-b".into(),
+            quota_vram_mib: 12288,
+            quota_storage_gib: 100,
+            priority_weight: 10,
+        })
+        .await
+    {
+        LocalResponse::Tenant(t) => t,
+        other => panic!("expected Tenant B, got {other:?}"),
+    };
+
+    // 1. Cross-node sandboxed execution burst: create workspace on Workstation (Node 1),
+    //    let StormScheduler auto-pick headless Worker (Node 2) -> auto FastCDC sync -> sandboxed exec!
+    let ws = match d1
+        .local_call(LocalRequest::WsCreate {
+            tenant_id: tenant_a.id,
+            name: "burst-build".into(),
+            from_dir: None,
+        })
+        .await
+    {
+        LocalResponse::Workspace(w) => w,
+        other => panic!("expected Workspace, got {other:?}"),
+    };
+    let live1 = match d1.local_call(LocalRequest::WsPath { ws_id: ws.id }).await {
+        LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
+        other => panic!("expected WorkspacePath, got {other:?}"),
+    };
+    std::fs::write(live1.join("src.txt"), b"from_workstation\n").unwrap();
+
+    let exec_res = match d1
+        .local_call(LocalRequest::ExecRun {
+            req: Box::new(ExecRequest {
+                tenant_id: tenant_a.id,
+                job_id: None,
+                workspace_id: Some(ws.id),
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "cat src.txt && echo compiled_ok > build.out && cat build.out".into(),
+                ],
+                sandbox: SandboxTier::TierA,
+                priority: PriorityClass::P2SwarmBatch,
+                egress_allow: Vec::new(),
+                timeout_secs: 15,
+                memory_max_mib: 512,
+                env: Vec::new(),
+            }),
+            target_node: None, // automatic placement -> prefers headless Worker (Node 2)!
+        })
+        .await
+    {
+        LocalResponse::ExecCompleted(r) => *r,
+        other => panic!("expected ExecCompleted, got {other:?}"),
+    };
+    assert_eq!(exec_res.exit_code, 0, "stderr: {}", exec_res.stderr);
+    assert_eq!(
+        exec_res.executed_on,
+        d2.node_id(),
+        "scheduler should prefer Worker Node 2 over Workstation Node 1"
+    );
+    assert!(exec_res.stdout.contains("from_workstation"));
+    assert!(exec_res.stdout.contains("compiled_ok"));
+    assert!(exec_res.output_snap_id.is_some());
+
+    // 2. Multi-tenant cross-node inference routing + KV slot erasure verification:
+    //    Attach a mock llama-server on Worker Node 2, query it from Workstation Node 1!
+    let mock_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_tcp.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut s, _)) = mock_tcp.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("action=erase") {
+                    r#"{"erased":true}"#
+                } else {
+                    r#"{"model":"gemma4-26b","choices":[{"message":{"role":"assistant","content":"tarski_ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":2}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    match d2
+        .local_call(LocalRequest::InferStartPool(Box::new(InferPoolSpec {
+            pool_id: "worker-gemma4".into(),
+            tier: InferTier::SwarmBatch,
+            model_slug: "gemma4-26b".into(),
+            arch: ModelArchProfile::Gemma4,
+            backend: InferBackendKind::ExternalHttp,
+            slots: 1,
+            ctx_size: 4096,
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            rpc_endpoints: Vec::new(),
+            model_path: None,
+        })))
+        .await
+    {
+        LocalResponse::InferPool(p) => assert!(p.running),
+        other => panic!("expected InferPool, got {other:?}"),
+    }
+
+    // Query SwarmBatch from Node 1 (no local pool!) -> automatically routes over mTLS to Node 2!
+    let r_a = match d1
+        .local_call(LocalRequest::InferAsk(Box::new(InferRequest {
+            tenant_id: tenant_a.id,
+            job_id: None,
+            tier: InferTier::SwarmBatch,
+            priority: PriorityClass::P1ForegroundAgent,
+            model_hint: None,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "tenant A prompt".into(),
+            }],
+            max_tokens: 32,
+            temperature_tenths: None,
+        })))
+        .await
+    {
+        LocalResponse::InferReplied(r) => *r,
+        other => panic!("expected routed InferReplied for tenant A, got {other:?}"),
+    };
+    assert_eq!(r_a.content, "tarski_ok");
+    assert!(!r_a.slot_erased_for_tenant_isolation);
+
+    // Tenant B hits same single slot -> MUST trigger KV erase on Node 2!
+    let r_b = match d1
+        .local_call(LocalRequest::InferAsk(Box::new(InferRequest {
+            tenant_id: tenant_b.id,
+            job_id: None,
+            tier: InferTier::SwarmBatch,
+            priority: PriorityClass::P0Interactive,
+            model_hint: None,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "tenant B prompt".into(),
+            }],
+            max_tokens: 32,
+            temperature_tenths: None,
+        })))
+        .await
+    {
+        LocalResponse::InferReplied(r) => *r,
+        other => panic!("expected routed InferReplied for tenant B, got {other:?}"),
+    };
+    assert_eq!(r_b.content, "tarski_ok");
+    assert!(
+        r_b.slot_erased_for_tenant_isolation,
+        "switching from tenant A to tenant B must erase KV slot"
+    );
+
+    // Verify storm scheduler snapshot reflects Node 2's active pool and coupled DRAM-BW budget.
+    match d2.local_call(LocalRequest::SchedStatus).await {
+        LocalResponse::SchedSnapshot(snaps) => {
+            let n2 = snaps.iter().find(|s| s.node_id == d2.node_id()).unwrap();
+            assert_eq!(n2.active_infer_pools, 1);
+            assert_eq!(n2.dram_bw_used, 75);
+        }
+        other => panic!("expected SchedSnapshot, got {other:?}"),
+    }
+
+    mock_srv.abort();
     d2.shutdown().await.unwrap();
     d1.shutdown().await.unwrap();
 }
