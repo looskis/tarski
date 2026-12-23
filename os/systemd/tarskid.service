@@ -1,15 +1,17 @@
 [Unit]
 Description=Tarski OS Multi-Plane Swarm Daemon (Mesh, CAS, CoW Workspaces, Compute)
-After=network-online.target tarski-role-detect.service tarski-fan-watchdog.service
-Wants=network-online.target tarski-role-detect.service
+After=network-online.target time-sync.target tarski-role-detect.service tarski-fan-watchdog.service
+Wants=network-online.target time-sync.target tarski-role-detect.service
 
 [Service]
 Type=simple
 Slice=tarski.slice
 Delegate=yes
+ExecCondition=/usr/local/bin/tarski-firstboot
 ExecStart=/usr/local/bin/tarskid run --data-dir /var/lib/tarski
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=15
 LimitNOFILE=65536
 Environment=RUST_LOG=info
 Environment=TARSKI_SOCKET=/var/lib/tarski/tarskid.sock

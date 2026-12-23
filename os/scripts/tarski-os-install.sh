@@ -29,8 +29,10 @@ UI_UNIT="none"
 USB4_IP=""
 USB4_PEER_OS="linux"
 MODE="install-only"
+AUTO_INIT="yes"
 NODE_NAME="$(hostname -s 2>/dev/null || echo tarski-m6)"
 LISTEN_ADDR="0.0.0.0:7420"
+LISTEN_EXPLICIT="no"
 JOIN_TOKEN=""
 
 while [[ $# -gt 0 ]]; do
@@ -41,10 +43,11 @@ while [[ $# -gt 0 ]]; do
     --ui) UI_UNIT="$2"; shift 2 ;;
     --usb4-ip) USB4_IP="$2"; shift 2 ;;
     --usb4-peer-os) USB4_PEER_OS="$2"; shift 2 ;;
+    --no-auto-init) AUTO_INIT="no"; shift ;;
     --init) MODE="init"; shift ;;
     --join) MODE="join"; JOIN_TOKEN="$2"; shift 2 ;;
     --name) NODE_NAME="$2"; shift 2 ;;
-    --listen) LISTEN_ADDR="$2"; shift 2 ;;
+    --listen) LISTEN_ADDR="$2"; LISTEN_EXPLICIT="yes"; shift 2 ;;
     -h|--help)
       sed -n '3,14p' "$0"
       exit 0
@@ -80,6 +83,7 @@ install -m 0755 "${BIN_DIR}/tarskid" "${ROOT}/usr/local/bin/tarskid"
 install -m 0755 "${BIN_DIR}/tarski" "${ROOT}/usr/local/bin/tarski"
 install -m 0755 "${OS_DIR}/bin/tarski-role-detect" "${ROOT}/usr/local/bin/tarski-role-detect"
 install -m 0755 "${OS_DIR}/bin/tarski-usb4-hotplug" "${ROOT}/usr/local/bin/tarski-usb4-hotplug"
+install -m 0755 "${OS_DIR}/bin/tarski-firstboot" "${ROOT}/usr/local/bin/tarski-firstboot"
 
 install -m 0644 "${OS_DIR}/systemd/tarski.slice" "${ROOT}/etc/systemd/system/tarski.slice"
 install -m 0644 "${OS_DIR}/systemd/tarski-role-detect.service" "${ROOT}/etc/systemd/system/tarski-role-detect.service"
@@ -91,6 +95,10 @@ install -m 0644 "${OS_DIR}/tmpfiles/tarski.conf" "${ROOT}/etc/tmpfiles.d/tarski.
 printf '%s\n' "${ROLE}" > "${ROOT}/etc/tarski/role"
 printf '%s\n' "${UI_UNIT}" > "${ROOT}/etc/tarski/ui-unit"
 printf '%s\n' "${USB4_PEER_OS}" > "${ROOT}/etc/tarski/usb4-peer-os"
+printf '%s\n' "${AUTO_INIT}" > "${ROOT}/etc/tarski/auto-init"
+if [[ "${LISTEN_EXPLICIT}" == "yes" ]]; then
+  printf '%s\n' "${LISTEN_ADDR}" > "${ROOT}/etc/tarski/listen-addr"
+fi
 if [[ -n "${USB4_IP}" ]]; then
   printf '%s\n' "${USB4_IP}" > "${ROOT}/etc/tarski/usb4-thunderbolt0.ip"
 fi

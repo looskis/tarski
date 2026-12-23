@@ -103,10 +103,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Run { data_dir, listen } => {
             let handle = DaemonHandle::start(&data_dir, listen.as_deref()).await?;
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await?;
             tracing::info!("received shutdown signal, draining tarskid...");
             handle.shutdown().await?;
         }
     }
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
 }

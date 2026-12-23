@@ -30,9 +30,10 @@ sudo ./tarski-os-install.sh \
 ```
 
 What `tarski-os-install.sh` sets up automatically:
-- Installs `/usr/local/bin/{tarskid,tarski,tarski-role-detect,tarski-usb4-hotplug}`.
+- Installs `/usr/local/bin/{tarskid,tarski,tarski-role-detect,tarski-usb4-hotplug,tarski-firstboot}`.
 - Creates a native **Btrfs subvolume** at `/var/lib/tarski/workspaces`.
 - Installs `/etc/systemd/system/{tarski.slice,tarski-role-detect.service,tarskid.service}`, `/etc/udev/rules.d/99-tarski-usb4.rules`, `/etc/sysctl.d/90-tarski-usb4.conf`, and `/etc/tmpfiles.d/tarski.conf`.
+- Enables zero-touch bare-metal first boot via `tarski-firstboot` (`ExecCondition=`): auto-joins if `/etc/tarski/join-token` is pre-seeded, or auto-initializes a ready single-node cluster on Boot #1 (disable with `--no-auto-init` or `/etc/tarski/auto-init=no`).
 - Preserves existing `tarski-fan-watchdog.service`, `tarski-ane.service`, and kernel rollback entries untouched.
 
 ### Join M6 Mac mini #2 (Headless Worker over 40 Gbps USB4)

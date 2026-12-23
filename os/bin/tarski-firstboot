@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Zero-touch bare-metal first-boot initializer (`ExecCondition=` for `tarskid.service`).
+#
+# Behavior on systemd startup:
+#   1. If `${DATA_DIR}/node.json` already exists -> exit 0 (start tarskid normally).
+#   2. If `${ETC_DIR}/join-token` exists and is non-empty -> auto-enroll via `tarskid join`,
+#      remove the single-use token file on success, and exit 0.
+#   3. If `${ETC_DIR}/auto-init` is `no`/`false`/`0` -> log and exit 1 (`ExecCondition=`
+#      skips starting `tarskid.service` cleanly with zero crash-loop or failed state).
+#   4. Otherwise (default bare-metal Boot #1) -> auto-initialize a ready 1-node Tarski OS
+#      cluster using the role detected by `tarski-role-detect`, the machine's hostname,
+#      and `0.0.0.0:7420` (or `${ETC_DIR}/listen-addr`), then exit 0 so `tarskid` starts live.
+
+DATA_DIR="${TARSKI_DATA_DIR:-/var/lib/tarski}"
+ETC_DIR="${TARSKI_ETC_DIR:-/etc/tarski}"
+RUN_DIR="${TARSKI_RUN_DIR:-/run/tarski}"
+TARSKID="${TARSKID_BIN:-/usr/local/bin/tarskid}"
+
+if [[ -f "${DATA_DIR}/node.json" ]]; then
+  exit 0
+fi
+
+mkdir -p "${DATA_DIR}"
+
+ROLE="worker"
+if [[ -r "${RUN_DIR}/active-role" ]]; then
+  ROLE="$(tr -d '[:space:]' < "${RUN_DIR}/active-role")"
+elif [[ -r "${ETC_DIR}/role" ]]; then
+  ROLE="$(tr -d '[:space:]' < "${ETC_DIR}/role")"
+fi
+if [[ "${ROLE}" != "workstation" ]]; then
+  ROLE="worker"
+fi
+
+NODE_NAME=""
+if [[ -r "${ETC_DIR}/node-name" ]]; then
+  NODE_NAME="$(tr -d '[:space:]' < "${ETC_DIR}/node-name")"
+fi
+if [[ -z "${NODE_NAME}" ]]; then
+  NODE_NAME="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo tarski-m6)"
+fi
+
+LISTEN_ADDR="0.0.0.0:7420"
+if [[ -r "${ETC_DIR}/listen-addr" ]]; then
+  CFG_LISTEN="$(tr -d '[:space:]' < "${ETC_DIR}/listen-addr")"
+  if [[ -n "${CFG_LISTEN}" ]]; then
+    LISTEN_ADDR="${CFG_LISTEN}"
+  fi
+fi
+
+# Path A: Pre-seeded single-use join token for unattended Worker fleet enrollment.
+if [[ -r "${ETC_DIR}/join-token" ]]; then
+  JOIN_TOKEN="$(tr -d '[:space:]' < "${ETC_DIR}/join-token")"
+  if [[ -n "${JOIN_TOKEN}" ]]; then
+    echo "tarski-firstboot: enrolling '${NODE_NAME}' (role=${ROLE}, listen=${LISTEN_ADDR}) via ${ETC_DIR}/join-token"
+    "${TARSKID}" join \
+      --data-dir "${DATA_DIR}" \
+      --name "${NODE_NAME}" \
+      --listen "${LISTEN_ADDR}" \
+      --token "${JOIN_TOKEN}" \
+      --role "${ROLE}"
+    rm -f "${ETC_DIR}/join-token"
+    exit 0
+  fi
+fi
+
+# Path B: Explicit opt-out of automatic first-boot initialization (no crash-loop).
+AUTO_INIT="yes"
+if [[ -r "${ETC_DIR}/auto-init" ]]; then
+  AUTO_INIT="$(tr -d '[:space:]' < "${ETC_DIR}/auto-init" | tr '[:upper:]' '[:lower:]')"
+fi
+if [[ "${AUTO_INIT}" == "no" || "${AUTO_INIT}" == "false" || "${AUTO_INIT}" == "0" ]]; then
+  echo "tarski-firstboot: ${DATA_DIR}/node.json absent and auto-init=${AUTO_INIT}; skipping tarskid start"
+  exit 1
+fi
+
+# Path C: Default bare-metal Boot #1 — initialize a live single-node Tarski OS cluster immediately.
+echo "tarski-firstboot: auto-initializing '${NODE_NAME}' (role=${ROLE}, listen=${LISTEN_ADDR})"
+"${TARSKID}" init \
+  --data-dir "${DATA_DIR}" \
+  --name "${NODE_NAME}" \
+  --listen "${LISTEN_ADDR}" \
+  --role "${ROLE}"
+exit 0

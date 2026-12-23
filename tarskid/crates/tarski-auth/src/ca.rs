@@ -28,6 +28,30 @@ pub struct ClusterCa {
     ca_key_pem: String,
 }
 
+/// Compute an X.509 `(not_before, not_after)` window tolerant of bare-metal/VM first-boot
+/// unsynced RTC clocks (e.g. 1970-01-01 before NTP sets the wall clock).
+///
+/// - `not_before` is anchored at the Unix epoch (`1970-01-01T00:00:00Z`) so peers booted before
+///   NTP sync never reject valid cluster certs as `NotValidYet`.
+/// - When `now` is synced (`year >= 2025`), `not_after = now + ttl` (normal rotation window).
+/// - When `now` is pre-NTP (`year < 2025`), `not_after` is floored to `2038-01-01T00:00:00Z`
+///   so jumping the clock forward via NTP never invalidates first-boot CA/node certificates.
+pub(crate) fn cert_validity_window(
+    now: OffsetDateTime,
+    ttl: Duration,
+) -> (OffsetDateTime, OffsetDateTime) {
+    let not_before = OffsetDateTime::UNIX_EPOCH;
+    let raw_after = now + ttl;
+    let not_after = if now.year() < 2025 {
+        let floor = OffsetDateTime::from_unix_timestamp(2_145_916_800) // 2038-01-01T00:00:00Z
+            .unwrap_or(raw_after);
+        if raw_after > floor { raw_after } else { floor }
+    } else {
+        raw_after
+    };
+    (not_before, not_after)
+}
+
 impl ClusterCa {
     /// Generate a brand-new Cluster Root CA.
     pub fn generate(cluster_name: &str) -> Result<Self, AuthError> {
@@ -39,9 +63,10 @@ impl ClusterCa {
         dn.push(DnType::CommonName, format!("Tarski Cluster CA ({cluster_name})"));
         dn.push(DnType::OrganizationName, "Tarski OS");
         params.distinguished_name = dn;
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - Duration::hours(1);
-        params.not_after = now + Duration::days(3650);
+        let (not_before, not_after) =
+            cert_validity_window(OffsetDateTime::now_utc(), Duration::days(3650));
+        params.not_before = not_before;
+        params.not_after = not_after;
 
         let cert = params.self_signed(&kp)?;
         let cluster_id = ClusterId::from_ca_der(cert.der().as_ref());
@@ -141,9 +166,12 @@ impl ClusterCa {
         dn.push(DnType::CommonName, expected_node_id.to_string());
         dn.push(DnType::OrganizationName, "Tarski OS");
         params.distinguished_name = dn;
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - Duration::minutes(5);
-        params.not_after = now + Duration::hours(ttl_hours.max(1));
+        let (not_before, not_after) = cert_validity_window(
+            OffsetDateTime::now_utc(),
+            Duration::hours(ttl_hours.max(1)),
+        );
+        params.not_before = not_before;
+        params.not_after = not_after;
 
         let ca_kp = KeyPair::from_pem(&self.ca_key_pem)?;
         let issuer = Issuer::from_ca_cert_pem(&self.ca_cert_pem, ca_kp)?;
@@ -200,4 +228,23 @@ pub(crate) fn pem_to_single_der(pem_str: &str) -> Result<Vec<u8>, AuthError> {
     let cert = CertificateDer::from_pem_slice(pem_str.as_bytes())
         .map_err(|e| AuthError::X509Parse(e.to_string()))?;
     Ok(cert.as_ref().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_validity_window_survives_unsynced_1970_boot_and_ntp_jump() {
+        let epoch_1970 = OffsetDateTime::UNIX_EPOCH + Duration::seconds(60);
+        let (nb, na) = cert_validity_window(epoch_1970, Duration::hours(DEFAULT_NODE_CERT_TTL_HOURS));
+        assert_eq!(nb, OffsetDateTime::UNIX_EPOCH);
+        assert!(na.year() >= 2038, "pre-NTP cert must survive jump to 2026+, got {na}");
+
+        // Normal synced clock preserves the exact TTL while keeping 1970 peer compatibility.
+        let synced_2026 = OffsetDateTime::from_unix_timestamp(1_798_000_000).unwrap();
+        let (nb2, na2) = cert_validity_window(synced_2026, Duration::hours(24 * 30));
+        assert_eq!(nb2, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(na2, synced_2026 + Duration::hours(24 * 30));
+    }
 }
