@@ -1,29 +1,38 @@
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tarski_auth::ca::{
     DEFAULT_NODE_CERT_TTL_HOURS, create_node_csr, load_node_cert_bundle, save_node_cert_bundle,
 };
 use tarski_auth::token::hash_join_token;
 use tarski_auth::{ClusterCa, NodeIdentity, generate_join_token, parse_join_token};
+use tarski_cas::{CasBulkClient, CasBulkServer, CasError, CasStore};
 use tarski_meta::{MetaEngine, MetaError};
-use tarski_net::{EnrollHandler, EnrollReply, MeshTransport, NetError, PeerHandler, enroll_with_leader};
-use tarski_proto::{
-    ClusterId, ClusterStatus, EnrollRequest, EnrollResponse, EnrollmentTokenRecord, JobEventKind,
-    JobId, JobStatus, LocalRequest, LocalResponse, MetaCommand, MetaResponse, NodeId, NodeProfile,
-    NodeRole, PeerRpcRequest, PeerRpcResponse, RaftNodeInfo, RaftRole, TenantId, TenantRecord,
-    now_unix_ms, read_frame, write_frame,
+use tarski_net::{
+    EnrollHandler, EnrollReply, MeshTransport, NetError, PeerHandler, build_linux_tune_commands,
+    enroll_with_leader, plan_usb4_fabric,
 };
+use tarski_proto::{
+    BlobManifest, CasBlobInfo, CasPullResult, ClusterId, ClusterStatus, Digest, EnrollRequest,
+    EnrollResponse, EnrollmentTokenRecord, JobEventKind, JobId, JobStatus, LocalRequest,
+    LocalResponse, MetaCommand, MetaResponse, ModelRecord, NodeId, NodeProfile, NodeRole,
+    NodeTelemetry, OsKind, PeerRpcRequest, PeerRpcResponse, RaftNodeInfo, RaftRole, SnapId,
+    TenantId, TenantRecord, WorkspaceId, WorkspaceManifest, WorkspaceMergeResult, WorkspaceRecord,
+    WorkspaceSnapRecord, WorkspaceSyncResult, WsApplySyncRequest, now_unix_ms, read_frame,
+    write_frame,
+};
+use tarski_telemetry::{collect_local_telemetry, current_rss_kib};
+use tarski_ws::{WorkspaceEngine, WorkspaceError, diff_manifests, find_lca_snapshot};
 use thiserror::Error;
 use tokio::net::UnixListener;
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 use tracing::{info, warn};
 
 use crate::config::NodeConfig;
-use crate::rss::current_rss_kib;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -35,6 +44,10 @@ pub enum DaemonError {
     Meta(#[from] MetaError),
     #[error("net error: {0}")]
     Net(#[from] NetError),
+    #[error("cas error: {0}")]
+    Cas(#[from] CasError),
+    #[error("workspace error: {0}")]
+    Workspace(#[from] WorkspaceError),
     #[error("wire error: {0}")]
     Wire(#[from] tarski_proto::WireError),
     #[error("invalid address '{0}': {1}")]
@@ -140,8 +153,13 @@ struct DaemonState {
     data_dir: PathBuf,
     cfg: NodeConfig,
     actual_addr: SocketAddr,
+    cas_addr: SocketAddr,
     meta: MetaEngine,
     mesh: MeshTransport,
+    cas: CasStore,
+    cas_client: CasBulkClient,
+    ws: WorkspaceEngine,
+    telemetry: RwLock<HashMap<NodeId, NodeTelemetry>>,
     cached_rev_epoch: AtomicU64,
 }
 
@@ -200,15 +218,24 @@ impl DaemonState {
         None
     }
 
+    fn all_peer_nodes(&self) -> Vec<RaftNodeInfo> {
+        let mut by_id: HashMap<NodeId, RaftNodeInfo> = HashMap::new();
+        for n in self.meta.reader().list_nodes().unwrap_or_default() {
+            by_id.insert(n.node_id, n);
+        }
+        let metrics = self.meta.metrics();
+        for (nid, info) in metrics.membership_config.membership().nodes() {
+            by_id.entry(*nid).or_insert_with(|| info.clone());
+        }
+        by_id.remove(&self.cfg.node_id);
+        by_id.into_values().collect()
+    }
+
     /// Broadcast a newly committed revocation epoch to all peers concurrently (`< 100 ms` target).
     async fn broadcast_revocation(&self, rev_epoch: u64) {
         self.cached_rev_epoch.fetch_max(rev_epoch, Ordering::SeqCst);
-        let nodes = self.meta.reader().list_nodes().unwrap_or_default();
         let mut tasks = Vec::new();
-        for node in nodes {
-            if node.node_id == self.cfg.node_id {
-                continue;
-            }
+        for node in self.all_peer_nodes() {
             let mesh = self.mesh.clone();
             tasks.push(tokio::spawn(async move {
                 let _ = tokio::time::timeout(
@@ -225,6 +252,55 @@ impl DaemonState {
         for t in tasks {
             let _ = t.await;
         }
+    }
+
+    /// Collect local physics telemetry and gossip it to peers over `tarski-ctrl/1` (never Raft).
+    async fn refresh_and_gossip_telemetry(&self) {
+        let nid = self.cfg.node_id;
+        let sample = match tokio::task::spawn_blocking(move || collect_local_telemetry(nid)).await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        self.telemetry.write().await.insert(nid, sample.clone());
+
+        for peer in self.all_peer_nodes() {
+            let mesh = self.mesh.clone();
+            let s = sample.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    mesh.call_peer(
+                        peer.node_id,
+                        &peer.ctrl_addr,
+                        PeerRpcRequest::TelemetryGossip(Box::new(s)),
+                    ),
+                )
+                .await;
+            });
+        }
+    }
+
+    async fn fetch_ws_manifest_anywhere(&self, digest: Digest) -> Result<WorkspaceManifest, String> {
+        if let Ok(Some(m)) = self.cas.get_ws_manifest(digest) {
+            return Ok(m);
+        }
+        for peer in self.all_peer_nodes() {
+            if let Ok(PeerRpcResponse::WsManifest(Some(m))) = self
+                .mesh
+                .call_peer(
+                    peer.node_id,
+                    &peer.ctrl_addr,
+                    PeerRpcRequest::WsGetManifest {
+                        manifest_digest: digest,
+                    },
+                )
+                .await
+            {
+                let _ = self.cas.save_ws_manifest(&m);
+                return Ok(m);
+            }
+        }
+        Err(format!("workspace manifest {digest} not found in cluster"))
     }
 
     async fn handle_peer_rpc(&self, _peer_id: NodeId, req: PeerRpcRequest) -> PeerRpcResponse {
@@ -266,6 +342,87 @@ impl DaemonState {
                 }
                 PeerRpcResponse::MetaWriteResult(res)
             }
+            PeerRpcRequest::TelemetryGossip(sample) => {
+                self.telemetry.write().await.insert(sample.node_id, *sample);
+                PeerRpcResponse::Ack
+            }
+            PeerRpcRequest::CasStatDigests { digests } => {
+                let cas = self.cas.clone();
+                let present = tokio::task::spawn_blocking(move || cas.stat_digests(&digests))
+                    .await
+                    .unwrap_or_default();
+                PeerRpcResponse::CasHaveDigests {
+                    present,
+                    cas_addr: self.cas_addr.to_string(),
+                }
+            }
+            PeerRpcRequest::CasGetManifest { manifest_digest } => {
+                let cas = self.cas.clone();
+                match tokio::task::spawn_blocking(move || cas.get_blob_manifest(manifest_digest))
+                    .await
+                {
+                    Ok(Ok(m)) => PeerRpcResponse::CasManifest(m),
+                    Ok(Err(e)) => PeerRpcResponse::Error(e.to_string()),
+                    Err(e) => PeerRpcResponse::Error(e.to_string()),
+                }
+            }
+            PeerRpcRequest::WsGetManifest { manifest_digest } => {
+                let cas = self.cas.clone();
+                match tokio::task::spawn_blocking(move || cas.get_ws_manifest(manifest_digest))
+                    .await
+                {
+                    Ok(Ok(m)) => PeerRpcResponse::WsManifest(m),
+                    Ok(Err(e)) => PeerRpcResponse::Error(e.to_string()),
+                    Err(e) => PeerRpcResponse::Error(e.to_string()),
+                }
+            }
+            PeerRpcRequest::WsApplySync(req) => {
+                let WsApplySyncRequest {
+                    workspace,
+                    snap,
+                    manifest,
+                    source_node,
+                    source_cas_addr,
+                } = *req;
+                // Collect unique FastCDC chunk digests required by `manifest`.
+                let unique_chunks: Vec<Digest> = manifest
+                    .files
+                    .iter()
+                    .flat_map(|f| f.chunks.iter().copied())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+
+                let (chunks_fetched, chunks_skipped, bytes_fetched) = match self
+                    .cas_client
+                    .pull_chunks(&self.cas, source_node, &source_cas_addr, &unique_chunks)
+                    .await
+                {
+                    Ok(stats) => stats,
+                    Err(e) => return PeerRpcResponse::Error(format!("chunk pull failed: {e}")),
+                };
+
+                let ws_eng = self.ws.clone();
+                let cas = self.cas.clone();
+                let tid = workspace.tenant_id;
+                let wid = workspace.id;
+                let sid = snap.snap_id;
+                let parent_sid = snap.parent_snap_id;
+                let hydrate_res = tokio::task::spawn_blocking(move || {
+                    ws_eng.hydrate_snapshot(tid, wid, sid, parent_sid, &manifest, &cas)
+                })
+                .await;
+
+                match hydrate_res {
+                    Ok(Ok(_live_path)) => PeerRpcResponse::WsSyncApplied {
+                        chunks_fetched,
+                        chunks_skipped,
+                        bytes_fetched,
+                    },
+                    Ok(Err(e)) => PeerRpcResponse::Error(format!("workspace hydrate failed: {e}")),
+                    Err(e) => PeerRpcResponse::Error(e.to_string()),
+                }
+            }
         }
     }
 
@@ -278,7 +435,6 @@ impl DaemonState {
             Err(e) => return EnrollReply::Err(e.to_string()),
         };
 
-        // 1. Atomically consume the single-use enrollment token in Raft.
         let consume_res = match self
             .meta
             .write(MetaCommand::ConsumeEnrollmentToken {
@@ -298,7 +454,6 @@ impl DaemonState {
             other => return EnrollReply::Err(format!("unexpected token reply: {other:?}")),
         };
 
-        // 2. Load Cluster CA, verify CSR proof-of-possession, and issue mTLS leaf cert.
         let ca = match ClusterCa::load_from_dir(&NodeConfig::identity_dir(&self.data_dir)) {
             Ok(ca) => ca,
             Err(e) => return EnrollReply::Err(format!("CA load error: {e}")),
@@ -314,8 +469,6 @@ impl DaemonState {
             Err(e) => return EnrollReply::Err(format!("CSR rejected: {e}")),
         };
 
-        // 3. Add joining peer into OpenRaft as a non-blocking Learner first so this RPC returns
-        //    immediately before the joining node starts listening.
         let peer_info = RaftNodeInfo {
             node_id: req.node_id,
             name: req.node_name.clone(),
@@ -333,27 +486,29 @@ impl DaemonState {
             return EnrollReply::Err(format!("raft add_learner failed: {e}"));
         }
 
-        // 4. If enrolled as Voter, promote automatically once the peer starts listening and catches up.
         if matches!(assigned_role, RaftRole::Voter) {
-            let state = self.clone();
+            let state = Arc::downgrade(self);
             let peer_id = req.node_id;
             let peer_addr = req.ctrl_addr.clone();
             tokio::spawn(async move {
                 for _ in 0..100 {
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    if state
+                    let Some(st) = state.upgrade() else {
+                        return;
+                    };
+                    if st
                         .mesh
                         .call_peer(
                             peer_id,
                             &peer_addr,
                             PeerRpcRequest::Ping {
-                                from: state.cfg.node_id,
+                                from: st.cfg.node_id,
                             },
                         )
                         .await
                         .is_ok()
                     {
-                        match state.meta.promote_voter(peer_id).await {
+                        match st.meta.promote_voter(peer_id).await {
                             Ok(()) => {
                                 info!(peer = %peer_id.short(), "promoted enrolled peer to Raft Voter");
                                 return;
@@ -384,6 +539,227 @@ impl DaemonState {
         })
     }
 
+    async fn handle_cas_list(&self) -> Result<Vec<CasBlobInfo>, String> {
+        let cas = self.cas.clone();
+        let local_blobs = tokio::task::spawn_blocking(move || cas.list_local_blobs())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let models = self.meta.reader().list_models().map_err(|e| e.to_string())?;
+
+        let mut by_digest: HashMap<Digest, CasBlobInfo> = HashMap::new();
+        for m in models {
+            by_digest.insert(
+                m.manifest_digest,
+                CasBlobInfo {
+                    manifest_digest: m.manifest_digest,
+                    slug: Some(m.slug),
+                    total_bytes: m.total_bytes,
+                    chunk_count: m.chunk_count,
+                    local_present: false,
+                    holders: Vec::new(),
+                },
+            );
+        }
+        for b in local_blobs {
+            let entry = by_digest
+                .entry(b.manifest_digest)
+                .or_insert_with(|| CasBlobInfo {
+                    manifest_digest: b.manifest_digest,
+                    slug: b.original_name.clone(),
+                    total_bytes: b.total_bytes,
+                    chunk_count: b.chunks.len() as u32,
+                    local_present: false,
+                    holders: Vec::new(),
+                });
+            entry.local_present = true;
+            if !entry.holders.contains(&self.cfg.node_id) {
+                entry.holders.push(self.cfg.node_id);
+            }
+        }
+
+        let all_digests: Vec<Digest> = by_digest.keys().copied().collect();
+        if !all_digests.is_empty() {
+            for peer in self.all_peer_nodes() {
+                if let Ok(PeerRpcResponse::CasHaveDigests { present, .. }) = self
+                    .mesh
+                    .call_peer(
+                        peer.node_id,
+                        &peer.ctrl_addr,
+                        PeerRpcRequest::CasStatDigests {
+                            digests: all_digests.clone(),
+                        },
+                    )
+                    .await
+                {
+                    for d in present {
+                        if let Some(info) = by_digest.get_mut(&d)
+                            && !info.holders.contains(&peer.node_id)
+                        {
+                            info.holders.push(peer.node_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<CasBlobInfo> = by_digest.into_values().collect();
+        out.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.manifest_digest.cmp(&b.manifest_digest)));
+        Ok(out)
+    }
+
+    async fn handle_cas_pull(
+        &self,
+        target: &str,
+        from_node: Option<NodeId>,
+        materialize_path: Option<String>,
+    ) -> Result<CasPullResult, String> {
+        let (manifest_digest, matched_slug) = if let Ok(d) = target.parse::<Digest>() {
+            (d, None)
+        } else if let Ok(Some(m)) = self.meta.reader().get_model_by_slug(target) {
+            (m.manifest_digest, Some(m.slug))
+        } else {
+            return Err(format!(
+                "unknown CAS digest or model slug '{target}'"
+            ));
+        };
+
+        // Already cached locally?
+        if self.cas.has_blob(manifest_digest) {
+            let m = self
+                .cas
+                .get_blob_manifest(manifest_digest)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "local manifest missing".to_string())?;
+            let mat = self.maybe_materialize(manifest_digest, matched_slug.as_deref(), materialize_path)?;
+            return Ok(CasPullResult {
+                manifest_digest,
+                total_bytes: m.total_bytes,
+                transferred_bytes: 0,
+                chunks_fetched: 0,
+                chunks_reused: m.chunks.len() as u32,
+                elapsed_ms: 0,
+                throughput_mb_s: 0.0,
+                materialized_path: mat,
+            });
+        }
+
+        // Locate a peer holding `manifest_digest` and discover its `tarski-cas/1` bulk TCP address.
+        let candidates: Vec<RaftNodeInfo> = match from_node {
+            Some(pid) => self
+                .all_peer_nodes()
+                .into_iter()
+                .filter(|n| n.node_id == pid)
+                .collect(),
+            None => self.all_peer_nodes(),
+        };
+
+        let mut source: Option<(NodeId, String, String)> = None;
+        for peer in candidates {
+            if let Ok(PeerRpcResponse::CasHaveDigests { present, cas_addr }) = self
+                .mesh
+                .call_peer(
+                    peer.node_id,
+                    &peer.ctrl_addr,
+                    PeerRpcRequest::CasStatDigests {
+                        digests: vec![manifest_digest],
+                    },
+                )
+                .await
+                && present.contains(&manifest_digest)
+            {
+                source = Some((peer.node_id, peer.ctrl_addr, cas_addr));
+                break;
+            }
+        }
+        let Some((peer_id, peer_ctrl_addr, peer_cas_addr)) = source else {
+            return Err(format!("no reachable peer holds {manifest_digest}"));
+        };
+
+        let manifest: BlobManifest = match self
+            .mesh
+            .call_peer(
+                peer_id,
+                &peer_ctrl_addr,
+                PeerRpcRequest::CasGetManifest { manifest_digest },
+            )
+            .await
+        {
+            Ok(PeerRpcResponse::CasManifest(Some(m))) => m,
+            Ok(PeerRpcResponse::CasManifest(None)) => {
+                return Err("peer did not return blob manifest".into());
+            }
+            Ok(PeerRpcResponse::Error(e)) => return Err(e),
+            Ok(other) => return Err(format!("unexpected manifest reply: {other:?}")),
+            Err(e) => return Err(e.to_string()),
+        };
+
+        let mut res = self
+            .cas_client
+            .pull_blob(&self.cas, peer_id, &peer_cas_addr, &manifest)
+            .await
+            .map_err(|e| e.to_string())?;
+        res.materialized_path =
+            self.maybe_materialize(manifest_digest, matched_slug.as_deref(), materialize_path)?;
+        Ok(res)
+    }
+
+    fn maybe_materialize(
+        &self,
+        manifest_digest: Digest,
+        slug: Option<&str>,
+        explicit_path: Option<String>,
+    ) -> Result<Option<String>, String> {
+        if let Some(p) = explicit_path {
+            self.cas
+                .materialize_blob(manifest_digest, Path::new(&p))
+                .map_err(|e| e.to_string())?;
+            return Ok(Some(p));
+        }
+        if let Some(s) = slug {
+            let out = self
+                .cas
+                .materialize_model_slug(s, manifest_digest)
+                .map_err(|e| e.to_string())?;
+            return Ok(Some(out.display().to_string()));
+        }
+        Ok(None)
+    }
+
+    async fn snapshot_ws_internal(
+        &self,
+        ws: &WorkspaceRecord,
+        label: String,
+    ) -> Result<(WorkspaceSnapRecord, WorkspaceManifest), String> {
+        let snap_id = SnapId::new();
+        let ws_eng = self.ws.clone();
+        let cas = self.cas.clone();
+        let tid = ws.tenant_id;
+        let wid = ws.id;
+        let manifest =
+            tokio::task::spawn_blocking(move || ws_eng.snapshot(tid, wid, snap_id, &cas))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+
+        let rec = WorkspaceSnapRecord {
+            snap_id,
+            workspace_id: ws.id,
+            parent_snap_id: ws.head_snap_id,
+            manifest_digest: manifest.manifest_digest,
+            label,
+            file_count: manifest.files.len() as u32,
+            total_bytes: manifest.total_bytes,
+            origin_node: self.cfg.node_id,
+            created_at_ms: now_unix_ms(),
+        };
+        match self.write_or_forward(MetaCommand::RecordSnapshot(rec.clone())).await {
+            Ok(MetaResponse::Snapshot(s)) => Ok((s, manifest)),
+            Ok(other) => Err(format!("unexpected snapshot reply: {other:?}")),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn handle_local_request(&self, req: LocalRequest) -> LocalResponse {
         match req {
             LocalRequest::Status => {
@@ -392,11 +768,15 @@ impl DaemonState {
                 let voters: Vec<NodeId> = mem.voter_ids().collect();
                 let learners: Vec<NodeId> = mem.non_write_voter_ids().collect();
                 let nodes = self.meta.reader().list_nodes().unwrap_or_default();
+                let mut telemetry: Vec<NodeTelemetry> =
+                    self.telemetry.read().await.values().cloned().collect();
+                telemetry.sort_by_key(|t| t.node_id);
                 LocalResponse::Status(ClusterStatus {
                     node_id: self.cfg.node_id,
                     node_name: self.cfg.node_name.clone(),
                     cluster_id: self.cfg.cluster_id,
                     ctrl_addr: self.actual_addr.to_string(),
+                    cas_addr: self.cas_addr.to_string(),
                     raft_state: format!("{:?}", metrics.state),
                     leader_id: metrics.current_leader,
                     current_term: metrics.current_term,
@@ -405,6 +785,7 @@ impl DaemonState {
                     voters,
                     learners,
                     nodes,
+                    telemetry,
                     rss_kib: current_rss_kib(),
                 })
             }
@@ -539,6 +920,449 @@ impl DaemonState {
                     Err(e) => LocalResponse::Error(e),
                 }
             }
+
+            // --- M1.2 Fabric ---
+            LocalRequest::FabricPlan => {
+                let nodes = self.meta.reader().list_nodes().unwrap_or_default();
+                LocalResponse::FabricPlan(plan_usb4_fabric(&nodes))
+            }
+            LocalRequest::FabricTune {
+                iface,
+                irq_cpus,
+                peer_os,
+                gpu_mem_limit_pct,
+                apply,
+            } => {
+                let nodes = self.meta.reader().list_nodes().unwrap_or_default();
+                let forward = nodes.len() >= 3;
+                let detected_peer_os = peer_os.or_else(|| {
+                    if self.all_peer_nodes().iter().any(|n| n.profile.os == OsKind::MacOs) {
+                        Some(OsKind::MacOs)
+                    } else {
+                        Some(OsKind::TarskiLinux)
+                    }
+                });
+                let interrupts = std::fs::read_to_string("/proc/interrupts").unwrap_or_default();
+                let commands = build_linux_tune_commands(
+                    &iface,
+                    &irq_cpus,
+                    detected_peer_os,
+                    gpu_mem_limit_pct,
+                    forward,
+                    &interrupts,
+                );
+                let mut applied = false;
+                if apply {
+                    if !cfg!(target_os = "linux") {
+                        return LocalResponse::Error(
+                            "--apply Linux USB4 tuning is only supported on Linux nodes".into(),
+                        );
+                    }
+                    for c in &commands {
+                        let shell_cmd = c.split("  #").next().unwrap_or(c);
+                        let status = std::process::Command::new("sh")
+                            .args(["-c", shell_cmd])
+                            .status();
+                        match status {
+                            Ok(s) if s.success() => {}
+                            Ok(s) => {
+                                return LocalResponse::Error(format!(
+                                    "tuning command exited {s}: {shell_cmd}"
+                                ));
+                            }
+                            Err(e) => return LocalResponse::Error(e.to_string()),
+                        }
+                    }
+                    applied = true;
+                }
+                LocalResponse::FabricTuneResult { commands, applied }
+            }
+
+            // --- M1.3 CAS ---
+            LocalRequest::CasImport { path, slug } => {
+                let cas = self.cas.clone();
+                let src = PathBuf::from(&path);
+                let orig = slug.clone();
+                let imported = tokio::task::spawn_blocking(move || cas.import_blob(&src, orig))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                let (manifest, _method) = match imported {
+                    Ok(pair) => pair,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+
+                if let Some(ref s) = slug {
+                    if let Err(e) = self.cas.materialize_model_slug(s, manifest.manifest_digest) {
+                        return LocalResponse::Error(format!("model materialize failed: {e}"));
+                    }
+                    let model_rec = ModelRecord {
+                        slug: s.clone(),
+                        manifest_digest: manifest.manifest_digest,
+                        total_bytes: manifest.total_bytes,
+                        chunk_count: manifest.chunks.len() as u32,
+                        created_at_ms: now_unix_ms(),
+                    };
+                    if let Err(e) = self.write_or_forward(MetaCommand::RegisterModel(model_rec)).await
+                    {
+                        return LocalResponse::Error(e);
+                    }
+                }
+
+                LocalResponse::CasImported(CasBlobInfo {
+                    manifest_digest: manifest.manifest_digest,
+                    slug: slug.or(manifest.original_name),
+                    total_bytes: manifest.total_bytes,
+                    chunk_count: manifest.chunks.len() as u32,
+                    local_present: true,
+                    holders: vec![self.cfg.node_id],
+                })
+            }
+            LocalRequest::CasList => match self.handle_cas_list().await {
+                Ok(list) => LocalResponse::CasBlobs(list),
+                Err(e) => LocalResponse::Error(e),
+            },
+            LocalRequest::CasPull {
+                target,
+                from_node,
+                materialize_path,
+            } => match self.handle_cas_pull(&target, from_node, materialize_path).await {
+                Ok(res) => LocalResponse::CasPulled(res),
+                Err(e) => LocalResponse::Error(e),
+            },
+
+            // --- M1.4 CoW Workspaces ---
+            LocalRequest::WsCreate {
+                tenant_id,
+                name,
+                from_dir,
+            } => {
+                let ws_id = WorkspaceId::new();
+                let ws_eng = self.ws.clone();
+                let from_path = from_dir.as_ref().map(PathBuf::from);
+                let create_res = tokio::task::spawn_blocking(move || {
+                    ws_eng.create_workspace(tenant_id, ws_id, from_path.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+                if let Err(e) = create_res {
+                    return LocalResponse::Error(e);
+                }
+
+                let now = now_unix_ms();
+                let mut rec = WorkspaceRecord {
+                    id: ws_id,
+                    tenant_id,
+                    name,
+                    parent_workspace_id: None,
+                    head_snap_id: None,
+                    origin_node: self.cfg.node_id,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                };
+                if let Err(e) = self
+                    .write_or_forward(MetaCommand::UpsertWorkspace(rec.clone()))
+                    .await
+                {
+                    return LocalResponse::Error(e);
+                }
+                if from_dir.is_some() {
+                    match self.snapshot_ws_internal(&rec, "init".into()).await {
+                        Ok((snap, _)) => rec.head_snap_id = Some(snap.snap_id),
+                        Err(e) => return LocalResponse::Error(e),
+                    }
+                }
+                LocalResponse::Workspace(rec)
+            }
+            LocalRequest::WsList { tenant_id } => match self.meta.reader().list_workspaces(tenant_id)
+            {
+                Ok(list) => LocalResponse::Workspaces(list),
+                Err(e) => LocalResponse::Error(e.to_string()),
+            },
+            LocalRequest::WsPath { ws_id } => match self.meta.reader().get_workspace(ws_id) {
+                Ok(Some(ws)) => {
+                    let p = self.ws.live_dir(ws.tenant_id, ws.id);
+                    LocalResponse::WorkspacePath(p.display().to_string())
+                }
+                Ok(None) => LocalResponse::Error(format!("workspace {ws_id} not found")),
+                Err(e) => LocalResponse::Error(e.to_string()),
+            },
+            LocalRequest::WsSnapshot { ws_id, label } => {
+                let ws = match self.meta.reader().get_workspace(ws_id) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                match self.snapshot_ws_internal(&ws, label).await {
+                    Ok((snap, _)) => LocalResponse::WorkspaceSnap(snap),
+                    Err(e) => LocalResponse::Error(e),
+                }
+            }
+            LocalRequest::WsListSnapshots { ws_id } => {
+                match self.meta.reader().list_snapshots(ws_id) {
+                    Ok(snaps) => LocalResponse::WorkspaceSnaps(snaps),
+                    Err(e) => LocalResponse::Error(e.to_string()),
+                }
+            }
+            LocalRequest::WsFork {
+                ws_id,
+                snap_id,
+                new_name,
+            } => {
+                let src_ws = match self.meta.reader().get_workspace(ws_id) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let chosen_snap = snap_id.or(src_ws.head_snap_id);
+                let new_ws_id = WorkspaceId::new();
+                let ws_eng = self.ws.clone();
+                let tid = src_ws.tenant_id;
+                let fork_res = tokio::task::spawn_blocking(move || {
+                    ws_eng.fork_workspace(tid, ws_id, chosen_snap, new_ws_id)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+                if let Err(e) = fork_res {
+                    return LocalResponse::Error(e);
+                }
+                let now = now_unix_ms();
+                let new_rec = WorkspaceRecord {
+                    id: new_ws_id,
+                    tenant_id: src_ws.tenant_id,
+                    name: new_name,
+                    parent_workspace_id: Some(ws_id),
+                    head_snap_id: chosen_snap,
+                    origin_node: self.cfg.node_id,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                };
+                match self
+                    .write_or_forward(MetaCommand::UpsertWorkspace(new_rec.clone()))
+                    .await
+                {
+                    Ok(MetaResponse::Workspace(w)) => LocalResponse::Workspace(w),
+                    Ok(other) => LocalResponse::Error(format!("unexpected fork reply: {other:?}")),
+                    Err(e) => LocalResponse::Error(e),
+                }
+            }
+            LocalRequest::WsDiff {
+                ws_id: _,
+                snap_a,
+                snap_b,
+            } => {
+                let sa = match self.meta.reader().get_snapshot(snap_a) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return LocalResponse::Error(format!("snapshot {snap_a} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let sb = match self.meta.reader().get_snapshot(snap_b) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return LocalResponse::Error(format!("snapshot {snap_b} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let ma = match self.fetch_ws_manifest_anywhere(sa.manifest_digest).await {
+                    Ok(m) => m,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+                let mb = match self.fetch_ws_manifest_anywhere(sb.manifest_digest).await {
+                    Ok(m) => m,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+                LocalResponse::WorkspaceDiff(diff_manifests(&ma, &mb))
+            }
+            LocalRequest::WsSync { ws_id, target_node } => {
+                let start = Instant::now();
+                let ws = match self.meta.reader().get_workspace(ws_id) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let Some(peer_addr) = self.resolve_node_addr(target_node) else {
+                    return LocalResponse::Error(format!(
+                        "target node {} not found",
+                        target_node.short()
+                    ));
+                };
+
+                // Always snapshot latest `live/` state before syncing so peer gets exact current tree.
+                let (snap, manifest) = match self.snapshot_ws_internal(&ws, "sync".into()).await {
+                    Ok(pair) => pair,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+
+                // Count changed files relative to parent snapshot for accurate reporting.
+                let changed_files = if let Some(pid) = snap.parent_snap_id
+                    && let Ok(Some(psnap)) = self.meta.reader().get_snapshot(pid)
+                    && let Ok(Some(pm)) = self.cas.get_ws_manifest(psnap.manifest_digest)
+                {
+                    diff_manifests(&pm, &manifest).len() as u32
+                } else {
+                    manifest.files.len() as u32
+                };
+
+                let total_files = manifest.files.len() as u32;
+                let total_bytes = manifest.total_bytes;
+
+                match self
+                    .mesh
+                    .call_peer(
+                        target_node,
+                        &peer_addr,
+                        PeerRpcRequest::WsApplySync(Box::new(WsApplySyncRequest {
+                            workspace: ws,
+                            snap: snap.clone(),
+                            manifest,
+                            source_node: self.cfg.node_id,
+                            source_cas_addr: self.cas_addr.to_string(),
+                        })),
+                    )
+                    .await
+                {
+                    Ok(PeerRpcResponse::WsSyncApplied {
+                        chunks_fetched,
+                        chunks_skipped,
+                        bytes_fetched,
+                    }) => {
+                        let elapsed = start.elapsed();
+                        let secs = elapsed.as_secs_f64().max(0.000_1);
+                        let throughput_mb_s = (bytes_fetched as f64) / (1024.0 * 1024.0) / secs;
+                        LocalResponse::WorkspaceSynced(WorkspaceSyncResult {
+                            workspace_id: ws_id,
+                            snap_id: snap.snap_id,
+                            target_node,
+                            total_files,
+                            changed_files,
+                            chunks_sent: chunks_fetched,
+                            chunks_skipped,
+                            bytes_sent: bytes_fetched,
+                            total_bytes,
+                            elapsed_ms: elapsed.as_millis() as u64,
+                            throughput_mb_s,
+                        })
+                    }
+                    Ok(PeerRpcResponse::Error(e)) => LocalResponse::Error(e),
+                    Ok(other) => LocalResponse::Error(format!("unexpected sync reply: {other:?}")),
+                    Err(e) => LocalResponse::Error(e.to_string()),
+                }
+            }
+            LocalRequest::WsMerge { src_ws, dst_ws } => {
+                let src = match self.meta.reader().get_workspace(src_ws) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return LocalResponse::Error(format!("workspace {src_ws} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let dst = match self.meta.reader().get_workspace(dst_ws) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return LocalResponse::Error(format!("workspace {dst_ws} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let Some(src_sid) = src.head_snap_id else {
+                    return LocalResponse::Error("source workspace has no snapshot yet".into());
+                };
+                let Some(dst_sid) = dst.head_snap_id else {
+                    return LocalResponse::Error("destination workspace has no snapshot yet".into());
+                };
+                let lca_snap = find_lca_snapshot(src_sid, dst_sid, |id| {
+                    self.meta.reader().get_snapshot(id).ok().flatten()
+                });
+
+                let src_snap = match self.meta.reader().get_snapshot(src_sid) {
+                    Ok(Some(s)) => s,
+                    _ => return LocalResponse::Error("source snapshot record missing".into()),
+                };
+                let dst_snap = match self.meta.reader().get_snapshot(dst_sid) {
+                    Ok(Some(s)) => s,
+                    _ => return LocalResponse::Error("destination snapshot record missing".into()),
+                };
+                let src_m = match self.fetch_ws_manifest_anywhere(src_snap.manifest_digest).await {
+                    Ok(m) => m,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+                let dst_m = match self.fetch_ws_manifest_anywhere(dst_snap.manifest_digest).await {
+                    Ok(m) => m,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+                let base_m = if let Some(lca_id) = lca_snap
+                    && let Ok(Some(lca_rec)) = self.meta.reader().get_snapshot(lca_id)
+                {
+                    self.fetch_ws_manifest_anywhere(lca_rec.manifest_digest)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+
+                let ws_eng = self.ws.clone();
+                let cas = self.cas.clone();
+                let tid = dst.tenant_id;
+                let merge_out = tokio::task::spawn_blocking(move || {
+                    ws_eng.apply_three_way_merge(
+                        base_m.as_ref(),
+                        &src_m,
+                        &dst_m,
+                        tid,
+                        dst_ws,
+                        &cas,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+
+                let (applied_files, conflicts) = match merge_out {
+                    Ok(pair) => pair,
+                    Err(e) => return LocalResponse::Error(e),
+                };
+
+                let merged_snap = if conflicts.is_empty() && !applied_files.is_empty() {
+                    match self
+                        .snapshot_ws_internal(&dst, format!("merge:{src_ws}"))
+                        .await
+                    {
+                        Ok((s, _)) => Some(s.snap_id),
+                        Err(e) => return LocalResponse::Error(e),
+                    }
+                } else {
+                    None
+                };
+
+                LocalResponse::WorkspaceMerged(WorkspaceMergeResult {
+                    src_ws,
+                    dst_ws,
+                    lca_snap,
+                    merged_snap,
+                    applied_files,
+                    conflicts,
+                })
+            }
+            LocalRequest::WsRollback { ws_id, snap_id } => {
+                let mut ws = match self.meta.reader().get_workspace(ws_id) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Err(e) => return LocalResponse::Error(e.to_string()),
+                };
+                let ws_eng = self.ws.clone();
+                let tid = ws.tenant_id;
+                let rb = tokio::task::spawn_blocking(move || ws_eng.rollback(tid, ws_id, snap_id))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                if let Err(e) = rb {
+                    return LocalResponse::Error(e);
+                }
+                ws.head_snap_id = Some(snap_id);
+                ws.updated_at_ms = now_unix_ms();
+                match self.write_or_forward(MetaCommand::UpsertWorkspace(ws)).await {
+                    Ok(MetaResponse::Workspace(w)) => LocalResponse::Workspace(w),
+                    Ok(other) => {
+                        LocalResponse::Error(format!("unexpected rollback reply: {other:?}"))
+                    }
+                    Err(e) => LocalResponse::Error(e),
+                }
+            }
         }
     }
 }
@@ -546,6 +1370,7 @@ impl DaemonState {
 /// Live handle to a running `tarskid` instance (used both by the CLI binary and integration tests).
 pub struct DaemonHandle {
     state: Arc<DaemonState>,
+    cas_server: CasBulkServer,
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -577,6 +1402,41 @@ impl DaemonHandle {
         let mesh = MeshTransport::bind(bind_addr, &ca_pem, &node_pem, identity.key_pem())?;
         let actual_addr = mesh.local_addr()?;
 
+        let cas = CasStore::open(data_dir)?;
+        let cas_client = CasBulkClient::new(&ca_pem, &node_pem, identity.key_pem())?;
+        let ws = WorkspaceEngine::open(data_dir)?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Bind dedicated TCP+TLS 1.3 `tarski-cas/1` bulk server on `ctrl_port + 1` (fallback `:0`).
+        let preferred_cas_addr =
+            SocketAddr::new(actual_addr.ip(), actual_addr.port().saturating_add(1));
+        let cas_server = match CasBulkServer::start(
+            preferred_cas_addr,
+            &ca_pem,
+            &node_pem,
+            identity.key_pem(),
+            cas.clone(),
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(srv) => srv,
+            Err(_) => {
+                let ephemeral = SocketAddr::new(actual_addr.ip(), 0);
+                CasBulkServer::start(
+                    ephemeral,
+                    &ca_pem,
+                    &node_pem,
+                    identity.key_pem(),
+                    cas.clone(),
+                    shutdown_rx.clone(),
+                )
+                .await?
+            }
+        };
+        let cas_addr = cas_server.local_addr();
+
         let meta = MetaEngine::start(
             cfg.node_id,
             &NodeConfig::meta_dir(data_dir),
@@ -584,18 +1444,19 @@ impl DaemonHandle {
         )
         .await?;
 
-        // Bootstrap single-node Raft cluster once on first boot after `tarskid init`.
         if cfg.bootstrap_single_node {
             let metrics = meta.metrics();
             let already_bootstrapped = metrics.last_log_index.is_some()
                 || metrics.membership_config.membership().nodes().next().is_some();
             if !already_bootstrapped {
+                let mut profile = NodeProfile::detect_local(cfg.role);
+                profile.cow_fs = ws.backend_kind();
                 let self_info = RaftNodeInfo {
                     node_id: cfg.node_id,
                     name: cfg.node_name.clone(),
                     ctrl_addr: actual_addr.to_string(),
                     raft_role: RaftRole::Voter,
-                    profile: NodeProfile::detect_local(cfg.role),
+                    profile,
                     joined_at_ms: now_unix_ms(),
                 };
                 meta.initialize_single_node(self_info).await?;
@@ -606,16 +1467,29 @@ impl DaemonHandle {
         }
 
         let initial_rev = meta.reader().rev_epoch().unwrap_or(1);
+        let init_node_id = cfg.node_id;
+        let initial_sample =
+            tokio::task::spawn_blocking(move || collect_local_telemetry(init_node_id))
+                .await
+                .ok();
+        let mut init_map = HashMap::new();
+        if let Some(s) = initial_sample {
+            init_map.insert(init_node_id, s);
+        }
+
         let state = Arc::new(DaemonState {
             data_dir: data_dir.to_path_buf(),
             cfg,
             actual_addr,
+            cas_addr,
             meta,
             mesh: mesh.clone(),
+            cas,
+            cas_client,
+            ws,
+            telemetry: RwLock::new(init_map),
             cached_rev_epoch: AtomicU64::new(initial_rev),
         });
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let peer_state = Arc::downgrade(&state);
         let peer_handler: PeerHandler = Arc::new(move |peer_id, req| {
@@ -641,7 +1515,26 @@ impl DaemonHandle {
 
         let quic_task = mesh.spawn_acceptor(peer_handler, enroll_handler, shutdown_rx.clone());
 
-        // Bind local Unix domain socket for `tarski` CLI and Cockpit clients.
+        // Background telemetry collector & gossip loop (every 2 s, strictly outside Raft).
+        let tel_state = Arc::downgrade(&state);
+        let mut tel_shutdown = shutdown_rx.clone();
+        let tel_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = tel_shutdown.changed() => {
+                        if *tel_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let Some(st) = tel_state.upgrade() else { break; };
+                        st.refresh_and_gossip_telemetry().await;
+                    }
+                }
+            }
+        });
+
         let socket_path = NodeConfig::socket_path(data_dir);
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
@@ -684,16 +1577,19 @@ impl DaemonHandle {
             node = %state.cfg.node_id.short(),
             name = %state.cfg.node_name,
             cluster = %state.cfg.cluster_id.short(),
-            addr = %actual_addr,
+            ctrl = %actual_addr,
+            cas = %cas_addr,
+            cow = ?state.ws.backend_kind(),
             socket = %socket_path.display(),
             "tarskid started"
         );
 
         Ok(Self {
             state,
+            cas_server,
             socket_path,
             shutdown_tx,
-            tasks: vec![quic_task, unix_task],
+            tasks: vec![quic_task, tel_task, unix_task],
         })
     }
 
@@ -707,6 +1603,10 @@ impl DaemonHandle {
 
     pub fn ctrl_addr(&self) -> SocketAddr {
         self.state.actual_addr
+    }
+
+    pub fn cas_addr(&self) -> SocketAddr {
+        self.state.cas_addr
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -726,25 +1626,24 @@ impl DaemonHandle {
         self.state.handle_local_request(req).await
     }
 
-    /// Cleanly stop OpenRaft, network listeners, and Unix socket so the UDP port is released
-    /// deterministically before `shutdown()` returns.
+    /// Cleanly stop OpenRaft, QUIC, CAS TCP server, telemetry, and Unix socket.
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         let Self {
             state,
+            cas_server,
             socket_path,
             shutdown_tx,
             tasks,
         } = self;
         let _ = shutdown_tx.send(true);
-        // Close QUIC first so any in-flight Raft replication RPCs unblock immediately.
         state.mesh.close_and_drain().await;
+        cas_server.stop().await;
         state.meta.shutdown().await?;
         for t in tasks {
             let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
         let _ = std::fs::remove_file(&socket_path);
         drop(state);
-        // Allow Quinn's UDP socket driver task to finish dropping the socket descriptor.
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(())
     }

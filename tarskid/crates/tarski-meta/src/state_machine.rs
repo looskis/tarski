@@ -10,8 +10,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tarski_proto::{
     Digest, EnrollmentTokenRecord, JobEvent, JobEventKind, JobId, JobRecord, JobStatus,
-    MetaCommand, MetaResponse, NodeId, RaftNodeInfo, RaftRole, TenantId, TenantRecord, decode_cbor,
-    encode_cbor,
+    MetaCommand, MetaResponse, ModelRecord, NodeId, RaftNodeInfo, RaftRole, SnapId, TenantId,
+    TenantRecord, WorkspaceId, WorkspaceRecord, WorkspaceSnapRecord, decode_cbor, encode_cbor,
 };
 
 use crate::types::{
@@ -38,6 +38,12 @@ struct MetaSnapshotPayload {
     tenants: Vec<TenantRecord>,
     enrollment_tokens: Vec<EnrollmentTokenRecord>,
     jobs: Vec<JobRecord>,
+    #[serde(default)]
+    models: Vec<ModelRecord>,
+    #[serde(default)]
+    workspaces: Vec<WorkspaceRecord>,
+    #[serde(default)]
+    workspace_snapshots: Vec<WorkspaceSnapRecord>,
 }
 
 /// Read-only handle into the local replicated SQLite WAL database (`meta.db`).
@@ -108,6 +114,39 @@ impl MetaReader {
         let guard = self.conn.lock().map_err(io_err)?;
         query_jobs(&guard, tenant_id)
     }
+
+    pub fn list_models(&self) -> Result<Vec<ModelRecord>, io::Error> {
+        let guard = self.conn.lock().map_err(io_err)?;
+        query_all_models(&guard)
+    }
+
+    pub fn get_model_by_slug(&self, slug: &str) -> Result<Option<ModelRecord>, io::Error> {
+        let guard = self.conn.lock().map_err(io_err)?;
+        query_model_by_slug(&guard, slug)
+    }
+
+    pub fn get_workspace(&self, id: WorkspaceId) -> Result<Option<WorkspaceRecord>, io::Error> {
+        let guard = self.conn.lock().map_err(io_err)?;
+        query_workspace(&guard, id)
+    }
+
+    pub fn list_workspaces(
+        &self,
+        tenant_id: Option<TenantId>,
+    ) -> Result<Vec<WorkspaceRecord>, io::Error> {
+        let guard = self.conn.lock().map_err(io_err)?;
+        query_workspaces(&guard, tenant_id)
+    }
+
+    pub fn get_snapshot(&self, snap_id: SnapId) -> Result<Option<WorkspaceSnapRecord>, io::Error> {
+        let guard = self.conn.lock().map_err(io_err)?;
+        query_snapshot(&guard, snap_id)
+    }
+
+    pub fn list_snapshots(&self, ws_id: WorkspaceId) -> Result<Vec<WorkspaceSnapRecord>, io::Error> {
+        let guard = self.conn.lock().map_err(io_err)?;
+        query_snapshots_for_ws(&guard, ws_id)
+    }
 }
 
 /// Embedded SQLite WAL OpenRaft state machine (`meta.db`, hard-capped to 4 MiB page cache).
@@ -176,6 +215,37 @@ impl SqliteStateMachine {
                 ts_ms INTEGER NOT NULL,
                 event_json TEXT NOT NULL,
                 PRIMARY KEY (job_id, seq)
+            );
+
+            CREATE TABLE IF NOT EXISTS models (
+                slug TEXT PRIMARY KEY,
+                manifest_digest TEXT NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workspaces (
+                ws_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                parent_ws_id TEXT,
+                head_snap_id TEXT,
+                origin_node TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workspace_snapshots (
+                snap_id TEXT PRIMARY KEY,
+                ws_id TEXT NOT NULL,
+                parent_snap_id TEXT,
+                manifest_digest TEXT NOT NULL,
+                label TEXT NOT NULL,
+                file_count INTEGER NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                origin_node TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
             );
             ",
         )
@@ -436,6 +506,283 @@ fn query_jobs(conn: &Connection, tenant_id: Option<TenantId>) -> Result<Vec<JobR
     Ok(out)
 }
 
+fn query_all_models(conn: &Connection) -> Result<Vec<ModelRecord>, io::Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT slug, manifest_digest, total_bytes, chunk_count, created_at_ms
+             FROM models ORDER BY slug ASC",
+        )
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(io_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (slug, dig, bytes, cnt, ts) = row.map_err(io_err)?;
+        out.push(ModelRecord {
+            slug,
+            manifest_digest: dig.parse().map_err(io_err)?,
+            total_bytes: bytes as u64,
+            chunk_count: cnt as u32,
+            created_at_ms: ts as u64,
+        });
+    }
+    Ok(out)
+}
+
+fn query_model_by_slug(conn: &Connection, slug: &str) -> Result<Option<ModelRecord>, io::Error> {
+    let row: Option<(String, String, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT slug, manifest_digest, total_bytes, chunk_count, created_at_ms
+             FROM models WHERE slug = ?1",
+            params![slug],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(io_err)?;
+    match row {
+        Some((slug, dig, bytes, cnt, ts)) => Ok(Some(ModelRecord {
+            slug,
+            manifest_digest: dig.parse().map_err(io_err)?,
+            total_bytes: bytes as u64,
+            chunk_count: cnt as u32,
+            created_at_ms: ts as u64,
+        })),
+        None => Ok(None),
+    }
+}
+
+type WsRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    i64,
+);
+
+fn parse_ws_row(r: WsRow) -> Result<WorkspaceRecord, io::Error> {
+    Ok(WorkspaceRecord {
+        id: r.0.parse().map_err(io_err)?,
+        tenant_id: r.1.parse().map_err(io_err)?,
+        name: r.2,
+        parent_workspace_id: r.3.map(|s| s.parse().map_err(io_err)).transpose()?,
+        head_snap_id: r.4.map(|s| s.parse().map_err(io_err)).transpose()?,
+        origin_node: r.5.parse().map_err(io_err)?,
+        created_at_ms: r.6 as u64,
+        updated_at_ms: r.7 as u64,
+    })
+}
+
+fn query_workspace(conn: &Connection, id: WorkspaceId) -> Result<Option<WorkspaceRecord>, io::Error> {
+    let row: Option<WsRow> = conn
+        .query_row(
+            "SELECT ws_id, tenant_id, name, parent_ws_id, head_snap_id, origin_node, created_at_ms, updated_at_ms
+             FROM workspaces WHERE ws_id = ?1",
+            params![id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(io_err)?;
+    row.map(parse_ws_row).transpose()
+}
+
+fn query_workspaces(
+    conn: &Connection,
+    tenant_id: Option<TenantId>,
+) -> Result<Vec<WorkspaceRecord>, io::Error> {
+    let mut out = Vec::new();
+    match tenant_id {
+        Some(tid) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ws_id, tenant_id, name, parent_ws_id, head_snap_id, origin_node, created_at_ms, updated_at_ms
+                     FROM workspaces WHERE tenant_id = ?1 ORDER BY created_at_ms ASC",
+                )
+                .map_err(io_err)?;
+            let rows = stmt
+                .query_map(params![tid.to_string()], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })
+                .map_err(io_err)?;
+            for r in rows {
+                out.push(parse_ws_row(r.map_err(io_err)?)?);
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ws_id, tenant_id, name, parent_ws_id, head_snap_id, origin_node, created_at_ms, updated_at_ms
+                     FROM workspaces ORDER BY created_at_ms ASC",
+                )
+                .map_err(io_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                })
+                .map_err(io_err)?;
+            for r in rows {
+                out.push(parse_ws_row(r.map_err(io_err)?)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+type SnapRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    i64,
+);
+
+fn parse_snap_row(r: SnapRow) -> Result<WorkspaceSnapRecord, io::Error> {
+    Ok(WorkspaceSnapRecord {
+        snap_id: r.0.parse().map_err(io_err)?,
+        workspace_id: r.1.parse().map_err(io_err)?,
+        parent_snap_id: r.2.map(|s| s.parse().map_err(io_err)).transpose()?,
+        manifest_digest: r.3.parse().map_err(io_err)?,
+        label: r.4,
+        file_count: r.5 as u32,
+        total_bytes: r.6 as u64,
+        origin_node: r.7.parse().map_err(io_err)?,
+        created_at_ms: r.8 as u64,
+    })
+}
+
+fn query_snapshot(
+    conn: &Connection,
+    snap_id: SnapId,
+) -> Result<Option<WorkspaceSnapRecord>, io::Error> {
+    let row: Option<SnapRow> = conn
+        .query_row(
+            "SELECT snap_id, ws_id, parent_snap_id, manifest_digest, label, file_count, total_bytes, origin_node, created_at_ms
+             FROM workspace_snapshots WHERE snap_id = ?1",
+            params![snap_id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(io_err)?;
+    row.map(parse_snap_row).transpose()
+}
+
+fn query_snapshots_for_ws(
+    conn: &Connection,
+    ws_id: WorkspaceId,
+) -> Result<Vec<WorkspaceSnapRecord>, io::Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT snap_id, ws_id, parent_snap_id, manifest_digest, label, file_count, total_bytes, origin_node, created_at_ms
+             FROM workspace_snapshots WHERE ws_id = ?1 ORDER BY created_at_ms ASC",
+        )
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map(params![ws_id.to_string()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .map_err(io_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(parse_snap_row(r.map_err(io_err)?)?);
+    }
+    Ok(out)
+}
+
+fn query_all_snapshots(conn: &Connection) -> Result<Vec<WorkspaceSnapRecord>, io::Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT snap_id, ws_id, parent_snap_id, manifest_digest, label, file_count, total_bytes, origin_node, created_at_ms
+             FROM workspace_snapshots ORDER BY created_at_ms ASC",
+        )
+        .map_err(io_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .map_err(io_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(parse_snap_row(r.map_err(io_err)?)?);
+    }
+    Ok(out)
+}
+
 fn apply_command(conn: &Connection, cmd: &MetaCommand) -> Result<MetaResponse, io::Error> {
     match cmd {
         MetaCommand::RegisterNode(info) => {
@@ -615,6 +962,77 @@ fn apply_command(conn: &Connection, cmd: &MetaCommand) -> Result<MetaResponse, i
                 .ok_or_else(|| io_err("job missing after append"))?;
             Ok(MetaResponse::Job(updated))
         }
+        MetaCommand::RegisterModel(m) => {
+            conn.execute(
+                "INSERT INTO models(slug, manifest_digest, total_bytes, chunk_count, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(slug) DO UPDATE SET
+                    manifest_digest = excluded.manifest_digest,
+                    total_bytes = excluded.total_bytes,
+                    chunk_count = excluded.chunk_count,
+                    created_at_ms = excluded.created_at_ms",
+                params![
+                    m.slug,
+                    m.manifest_digest.to_string(),
+                    m.total_bytes as i64,
+                    m.chunk_count as i64,
+                    m.created_at_ms as i64,
+                ],
+            )
+            .map_err(io_err)?;
+            Ok(MetaResponse::Model(m.clone()))
+        }
+        MetaCommand::UpsertWorkspace(w) => {
+            conn.execute(
+                "INSERT INTO workspaces(ws_id, tenant_id, name, parent_ws_id, head_snap_id, origin_node, created_at_ms, updated_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(ws_id) DO UPDATE SET
+                    name = excluded.name,
+                    head_snap_id = excluded.head_snap_id,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    w.id.to_string(),
+                    w.tenant_id.to_string(),
+                    w.name,
+                    w.parent_workspace_id.map(|p| p.to_string()),
+                    w.head_snap_id.map(|s| s.to_string()),
+                    w.origin_node.to_string(),
+                    w.created_at_ms as i64,
+                    w.updated_at_ms as i64,
+                ],
+            )
+            .map_err(io_err)?;
+            Ok(MetaResponse::Workspace(w.clone()))
+        }
+        MetaCommand::RecordSnapshot(s) => {
+            conn.execute(
+                "INSERT INTO workspace_snapshots(snap_id, ws_id, parent_snap_id, manifest_digest, label, file_count, total_bytes, origin_node, created_at_ms)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(snap_id) DO NOTHING",
+                params![
+                    s.snap_id.to_string(),
+                    s.workspace_id.to_string(),
+                    s.parent_snap_id.map(|p| p.to_string()),
+                    s.manifest_digest.to_string(),
+                    s.label,
+                    s.file_count as i64,
+                    s.total_bytes as i64,
+                    s.origin_node.to_string(),
+                    s.created_at_ms as i64,
+                ],
+            )
+            .map_err(io_err)?;
+            conn.execute(
+                "UPDATE workspaces SET head_snap_id = ?1, updated_at_ms = ?2 WHERE ws_id = ?3",
+                params![
+                    s.snap_id.to_string(),
+                    s.created_at_ms as i64,
+                    s.workspace_id.to_string(),
+                ],
+            )
+            .map_err(io_err)?;
+            Ok(MetaResponse::Snapshot(s.clone()))
+        }
     }
 }
 
@@ -641,6 +1059,9 @@ impl RaftSnapshotBuilder<TypeConfig> for SqliteStateMachine {
                 tenants: query_all_tenants(&guard)?,
                 enrollment_tokens: query_all_tokens(&guard)?,
                 jobs: query_jobs(&guard, None)?,
+                models: query_all_models(&guard)?,
+                workspaces: query_workspaces(&guard, None)?,
+                workspace_snapshots: query_all_snapshots(&guard)?,
             };
             let payload = encode_cbor(&payload_struct).map_err(io_err)?;
             let meta = SnapshotMeta {
@@ -751,7 +1172,10 @@ impl RaftStateMachine<TypeConfig> for SqliteStateMachine {
                  DELETE FROM tenants;
                  DELETE FROM enrollment_tokens;
                  DELETE FROM job_events;
-                 DELETE FROM jobs;",
+                 DELETE FROM jobs;
+                 DELETE FROM models;
+                 DELETE FROM workspace_snapshots;
+                 DELETE FROM workspaces;",
             )
             .map_err(io_err)?;
 
@@ -802,6 +1226,15 @@ impl RaftStateMachine<TypeConfig> for SqliteStateMachine {
                     )
                     .map_err(io_err)?;
                 }
+            }
+            for model in &decoded.models {
+                let _ = apply_command(&tx, &MetaCommand::RegisterModel(model.clone()))?;
+            }
+            for ws in &decoded.workspaces {
+                let _ = apply_command(&tx, &MetaCommand::UpsertWorkspace(ws.clone()))?;
+            }
+            for snap in &decoded.workspace_snapshots {
+                let _ = apply_command(&tx, &MetaCommand::RecordSnapshot(snap.clone()))?;
             }
 
             write_sm_meta(&tx, "rev_epoch", &decoded.rev_epoch)?;

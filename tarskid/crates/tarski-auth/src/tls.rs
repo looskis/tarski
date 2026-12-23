@@ -8,7 +8,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tarski_proto::{ALPN_CTRL, ALPN_ENROLL, ClusterId, NodeId};
+use tarski_proto::{ALPN_CAS, ALPN_CTRL, ALPN_ENROLL, ClusterId, NodeId};
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::FromDer;
 
@@ -133,6 +133,53 @@ pub fn build_quinn_enroll_client_config(
 
     let quic_cfg = QuicClientConfig::try_from(tls_cfg)?;
     Ok(quinn::ClientConfig::new(Arc::new(quic_cfg)))
+}
+
+/// Build strict mTLS 1.3 `rustls::ServerConfig` for TCP bulk CAS streaming (`ALPN_CAS`).
+pub fn build_cas_tls_server_config(
+    ca_cert_pem: &str,
+    node_cert_pem: &str,
+    node_key_pem: &str,
+) -> Result<Arc<rustls::ServerConfig>, AuthError> {
+    let provider = ensure_crypto_provider();
+    let ca_der = load_cert_der(ca_cert_pem)?;
+    let node_der = load_cert_der(node_cert_pem)?;
+    let key_der = load_key_der(node_key_pem)?;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_der.clone())?;
+    let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|e| AuthError::X509Parse(e.to_string()))?;
+
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(vec![node_der, ca_der], key_der)?;
+    tls_cfg.alpn_protocols = vec![ALPN_CAS.to_vec()];
+    Ok(Arc::new(tls_cfg))
+}
+
+/// Build strict mTLS 1.3 `rustls::ClientConfig` for TCP bulk CAS streaming (`ALPN_CAS`).
+pub fn build_cas_tls_client_config(
+    ca_cert_pem: &str,
+    node_cert_pem: &str,
+    node_key_pem: &str,
+) -> Result<Arc<rustls::ClientConfig>, AuthError> {
+    let provider = ensure_crypto_provider();
+    let ca_der = load_cert_der(ca_cert_pem)?;
+    let node_der = load_cert_der(node_cert_pem)?;
+    let key_der = load_key_der(node_key_pem)?;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_der.clone())?;
+
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![node_der, ca_der], key_der)?;
+    tls_cfg.alpn_protocols = vec![ALPN_CAS.to_vec()];
+    Ok(Arc::new(tls_cfg))
 }
 
 #[derive(Debug)]

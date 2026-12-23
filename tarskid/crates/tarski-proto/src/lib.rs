@@ -1,6 +1,8 @@
 pub mod capability;
 pub mod ids;
 pub mod meta;
+pub mod storage;
+pub mod telemetry;
 pub mod wire;
 
 pub use capability::{
@@ -13,8 +15,14 @@ pub use meta::{
     JobRecord, JobStatus, MetaCommand, MetaResponse, NodeProfile, NodeRole, OsKind, RaftNodeInfo,
     RaftRole, TenantRecord, now_unix_ms, now_unix_s,
 };
+pub use storage::{
+    ALPN_CAS, BLOB_CHUNK_SIZE, BlobManifest, CasBlobInfo, CasPullResult, DiffChangeKind,
+    MergeConflict, ModelRecord, WorkspaceDiffEntry, WorkspaceFileEntry, WorkspaceManifest,
+    WorkspaceMergeResult, WorkspaceRecord, WorkspaceSnapRecord, WorkspaceSyncResult,
+};
+pub use telemetry::{FabricPlan, LinkKind, LinkTelemetry, NodeTelemetry, StormState, Usb4HopPlan};
 pub use wire::{
     ALPN_CTRL, ALPN_ENROLL, ClusterStatus, EnrollRequest, EnrollResponse, LocalRequest,
-    LocalResponse, MAX_FRAME_BYTES, PeerRpcRequest, PeerRpcResponse, WireError, decode_cbor,
-    encode_cbor, read_frame, write_frame,
+    LocalResponse, MAX_FRAME_BYTES, PeerRpcRequest, PeerRpcResponse, WireError, WsApplySyncRequest,
+    decode_cbor, encode_cbor, read_frame, write_frame,
 };

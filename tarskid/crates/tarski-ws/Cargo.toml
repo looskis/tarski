@@ -1,0 +1,15 @@
+[package]
+name = "tarski-ws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+libc.workspace = true
+tarski-cas.workspace = true
+tarski-proto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

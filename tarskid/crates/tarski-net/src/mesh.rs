@@ -104,15 +104,18 @@ impl MeshTransport {
             self.endpoint.wait_idle(),
         )
         .await;
-        // Rebind the draining EndpointDriver onto an ephemeral socket so the original UDP listen
-        // port is released synchronously to the OS.
+        // Rebind twice onto ephemeral sockets: `quinn::Endpoint::rebind` moves the previous socket
+        // into `inner.prev_socket`, so a second `rebind` displaces and drops the original UDP FD.
         let dummy_bind = match self.endpoint.local_addr() {
             Ok(a) if a.is_ipv6() => "[::1]:0",
             _ => "127.0.0.1:0",
         };
-        if let Ok(dummy) = std::net::UdpSocket::bind(dummy_bind) {
-            let _ = self.endpoint.rebind(dummy);
+        for _ in 0..2 {
+            if let Ok(dummy) = std::net::UdpSocket::bind(dummy_bind) {
+                let _ = self.endpoint.rebind(dummy);
+            }
         }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
     async fn get_or_connect(

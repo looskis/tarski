@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::SandboxTier;
 use crate::ids::{Digest, JobId, NodeId, SnapId, TenantId};
+use crate::storage::{ModelRecord, WorkspaceRecord, WorkspaceSnapRecord};
 
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -257,6 +258,9 @@ pub enum MetaCommand {
         kind: JobEventKind,
         ts_ms: u64,
     },
+    RegisterModel(ModelRecord),
+    UpsertWorkspace(WorkspaceRecord),
+    RecordSnapshot(WorkspaceSnapRecord),
 }
 
 impl std::fmt::Display for MetaCommand {
@@ -273,6 +277,9 @@ impl std::fmt::Display for MetaCommand {
             }
             Self::CreateJob { id, title, .. } => write!(f, "CreateJob({id}, {title})"),
             Self::AppendJobEvent { job_id, .. } => write!(f, "AppendJobEvent({job_id})"),
+            Self::RegisterModel(m) => write!(f, "RegisterModel({})", m.slug),
+            Self::UpsertWorkspace(w) => write!(f, "UpsertWorkspace({}:{})", w.id, w.name),
+            Self::RecordSnapshot(s) => write!(f, "RecordSnapshot({})", s.snap_id),
         }
     }
 }
@@ -291,5 +298,8 @@ pub enum MetaResponse {
     },
     RevocationEpoch(u64),
     Job(JobRecord),
+    Model(ModelRecord),
+    Workspace(WorkspaceRecord),
+    Snapshot(WorkspaceSnapRecord),
     Error(String),
 }

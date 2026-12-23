@@ -350,3 +350,275 @@ async fn rogue_ca_client_is_rejected_on_ctrl_alpn() {
     rogue_mesh.close();
     d1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let addr1 = reserve_free_udp_addr();
+    let addr2 = reserve_free_udp_addr();
+
+    init_cluster(dir1.path(), "mac-1", &addr1, NodeRole::Workstation).unwrap();
+    let d1 = DaemonHandle::start(dir1.path(), None).await.unwrap();
+    assert_eq!(
+        d1.meta().wait_for_leader(Duration::from_secs(5)).await,
+        Some(d1.node_id())
+    );
+
+    let token = match d1
+        .local_call(LocalRequest::MintJoinToken {
+            role: RaftRole::Voter,
+            ttl_secs: 300,
+        })
+        .await
+    {
+        LocalResponse::JoinToken { token, .. } => token,
+        other => panic!("expected JoinToken, got {other:?}"),
+    };
+    join_cluster(dir2.path(), "mac-2", &addr2, &token, NodeRole::Worker)
+        .await
+        .unwrap();
+    let d2 = DaemonHandle::start(dir2.path(), None).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            matches!(
+                d1.local_call(LocalRequest::Status).await,
+                LocalResponse::Status(s) if s.voters.len() == 2
+            )
+        })
+        .await
+    );
+
+    // 1. M1.2: Verify live physics telemetry gossip reaches both nodes + USB4 fabric plan works.
+    let telemetry_synced = wait_until(Duration::from_secs(6), || async {
+        match d1.local_call(LocalRequest::Status).await {
+            LocalResponse::Status(s) => s.telemetry.len() == 2,
+            _ => false,
+        }
+    })
+    .await;
+    assert!(telemetry_synced, "both nodes should exchange live telemetry");
+
+    match d1.local_call(LocalRequest::FabricPlan).await {
+        LocalResponse::FabricPlan(plan) => {
+            assert_eq!(plan.links.len(), 1);
+            assert_eq!(plan.links[0].subnet, "10.42.0.0/30");
+        }
+        other => panic!("expected FabricPlan, got {other:?}"),
+    }
+
+    // 2. M1.3: Import a 10 MiB synthetic GGUF on Node 1, pull over mTLS TCP `tarski-cas/1` on Node 2.
+    let gguf_src = dir1.path().join("gemma4-mini-test.gguf");
+    let gguf_bytes: Vec<u8> = (0..(10 * 1024 * 1024))
+        .map(|i| ((i * 17 + 3) % 251) as u8)
+        .collect();
+    std::fs::write(&gguf_src, &gguf_bytes).unwrap();
+
+    let imported = match d1
+        .local_call(LocalRequest::CasImport {
+            path: gguf_src.display().to_string(),
+            slug: Some("gemma4-test.gguf".into()),
+        })
+        .await
+    {
+        LocalResponse::CasImported(b) => b,
+        other => panic!("expected CasImported, got {other:?}"),
+    };
+    assert_eq!(imported.chunk_count, 3);
+
+    // Wait for Raft model slug replication on Node 2.
+    assert!(
+        wait_until(Duration::from_secs(5), || async {
+            d2.meta()
+                .reader()
+                .get_model_by_slug("gemma4-test.gguf")
+                .ok()
+                .flatten()
+                .is_some()
+        })
+        .await
+    );
+
+    let pulled = match d2
+        .local_call(LocalRequest::CasPull {
+            target: "gemma4-test.gguf".into(),
+            from_node: None,
+            materialize_path: None,
+        })
+        .await
+    {
+        LocalResponse::CasPulled(r) => r,
+        other => panic!("expected CasPulled, got {other:?}"),
+    };
+    assert_eq!(pulled.chunks_fetched, 3);
+    assert_eq!(pulled.transferred_bytes, gguf_bytes.len() as u64);
+    let mat_path = pulled.materialized_path.expect("model slug auto-materialized");
+    assert_eq!(std::fs::read(&mat_path).unwrap(), gguf_bytes);
+
+    // Second pull must reuse all 3 chunks (0 bytes transferred).
+    let pulled_again = match d2
+        .local_call(LocalRequest::CasPull {
+            target: "gemma4-test.gguf".into(),
+            from_node: None,
+            materialize_path: None,
+        })
+        .await
+    {
+        LocalResponse::CasPulled(r) => r,
+        other => panic!("expected dedup CasPulled, got {other:?}"),
+    };
+    assert_eq!(pulled_again.chunks_fetched, 0);
+    assert_eq!(pulled_again.chunks_reused, 3);
+
+    // 3. M1.4: Cross-node CoW workspace snapshot, FastCDC delta sync, fork, 3-way merge & rollback.
+    let tenant = match d1
+        .local_call(LocalRequest::CreateTenant {
+            name: "swarm".into(),
+            quota_vram_mib: 12288,
+            quota_storage_gib: 100,
+            priority_weight: 10,
+        })
+        .await
+    {
+        LocalResponse::Tenant(t) => t,
+        other => panic!("expected Tenant, got {other:?}"),
+    };
+
+    let ws_main = match d1
+        .local_call(LocalRequest::WsCreate {
+            tenant_id: tenant.id,
+            name: "repo-main".into(),
+            from_dir: None,
+        })
+        .await
+    {
+        LocalResponse::Workspace(w) => w,
+        other => panic!("expected Workspace, got {other:?}"),
+    };
+    let live1 = match d1.local_call(LocalRequest::WsPath { ws_id: ws_main.id }).await {
+        LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
+        other => panic!("expected WorkspacePath, got {other:?}"),
+    };
+
+    // Populate a non-repeating 3 MiB binary asset + two source files so every FastCDC chunk is distinct.
+    let mut big_asset = Vec::with_capacity(3 * 1024 * 1024);
+    let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+    for _ in 0..(3 * 1024 * 1024 / 8) {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        big_asset.extend_from_slice(&rng.to_le_bytes());
+    }
+    std::fs::write(live1.join("dataset.bin"), &big_asset).unwrap();
+    std::fs::write(live1.join("main.rs"), b"fn main() { println!(\"v1\"); }\n").unwrap();
+    std::fs::write(live1.join("shared.toml"), b"ver = 1\n").unwrap();
+
+    let s0 = match d1
+        .local_call(LocalRequest::WsSnapshot {
+            ws_id: ws_main.id,
+            label: "base".into(),
+        })
+        .await
+    {
+        LocalResponse::WorkspaceSnap(s) => s,
+        other => panic!("expected WorkspaceSnap, got {other:?}"),
+    };
+
+    // Initial full sync to Node 2.
+    let sync1 = match d1
+        .local_call(LocalRequest::WsSync {
+            ws_id: ws_main.id,
+            target_node: d2.node_id(),
+        })
+        .await
+    {
+        LocalResponse::WorkspaceSynced(r) => r,
+        other => panic!("expected WorkspaceSynced, got {other:?}"),
+    };
+    assert!(sync1.bytes_sent >= 3 * 1024 * 1024);
+
+    // Edit ONLY main.rs (~40 bytes) -> incremental FastCDC delta sync must skip the 3 MiB dataset!
+    std::fs::write(live1.join("main.rs"), b"fn main() { println!(\"v2-delta\"); }\n").unwrap();
+    let sync2 = match d1
+        .local_call(LocalRequest::WsSync {
+            ws_id: ws_main.id,
+            target_node: d2.node_id(),
+        })
+        .await
+    {
+        LocalResponse::WorkspaceSynced(r) => r,
+        other => panic!("expected delta WorkspaceSynced, got {other:?}"),
+    };
+    assert!(
+        sync2.chunks_skipped >= 3 && sync2.bytes_sent < 4096,
+        "expected FastCDC delta sync to skip 3 MiB asset: {sync2:?}"
+    );
+
+    // Verify Node 2's hydrated live workspace matches byte-for-byte!
+    let live2 = match d2.local_call(LocalRequest::WsPath { ws_id: ws_main.id }).await {
+        LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
+        other => panic!("expected WorkspacePath on node 2, got {other:?}"),
+    };
+    assert_eq!(std::fs::read(live2.join("dataset.bin")).unwrap(), big_asset);
+    assert_eq!(
+        std::fs::read(live2.join("main.rs")).unwrap(),
+        b"fn main() { println!(\"v2-delta\"); }\n"
+    );
+
+    // Fork from s0, diverge cleanly + with a conflict, verify 3-way LCA merge + rollback.
+    let ws_fork = match d1
+        .local_call(LocalRequest::WsFork {
+            ws_id: ws_main.id,
+            snap_id: Some(s0.snap_id),
+            new_name: "agent-branch".into(),
+        })
+        .await
+    {
+        LocalResponse::Workspace(w) => w,
+        other => panic!("expected forked Workspace, got {other:?}"),
+    };
+    let live_fork = match d1.local_call(LocalRequest::WsPath { ws_id: ws_fork.id }).await {
+        LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
+        other => panic!("expected fork WorkspacePath, got {other:?}"),
+    };
+    std::fs::write(live_fork.join("agent_helper.rs"), b"pub fn help() {}\n").unwrap();
+    std::fs::write(live_fork.join("shared.toml"), b"ver = 2 # agent\n").unwrap();
+    d1.local_call(LocalRequest::WsSnapshot {
+        ws_id: ws_fork.id,
+        label: "agent-done".into(),
+    })
+    .await;
+
+    std::fs::write(live1.join("shared.toml"), b"ver = 3 # main\n").unwrap();
+    d1.local_call(LocalRequest::WsSnapshot {
+        ws_id: ws_main.id,
+        label: "main-edit".into(),
+    })
+    .await;
+
+    let merged = match d1
+        .local_call(LocalRequest::WsMerge {
+            src_ws: ws_fork.id,
+            dst_ws: ws_main.id,
+        })
+        .await
+    {
+        LocalResponse::WorkspaceMerged(m) => m,
+        other => panic!("expected WorkspaceMerged, got {other:?}"),
+    };
+    assert_eq!(merged.lca_snap, Some(s0.snap_id));
+    assert_eq!(merged.applied_files, vec!["agent_helper.rs".to_string()]);
+    assert_eq!(merged.conflicts.len(), 1);
+    assert_eq!(merged.conflicts[0].path, "shared.toml");
+    assert!(live1.join("agent_helper.rs").exists());
+
+    // Roll back main to s0.
+    d1.local_call(LocalRequest::WsRollback {
+        ws_id: ws_main.id,
+        snap_id: s0.snap_id,
+    })
+    .await;
+    assert!(!live1.join("agent_helper.rs").exists());
+    assert_eq!(std::fs::read(live1.join("shared.toml")).unwrap(), b"ver = 1\n");
+
+    d2.shutdown().await.unwrap();
+    d1.shutdown().await.unwrap();
+}

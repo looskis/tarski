@@ -8,8 +8,9 @@ pub use ca::{ClusterCa, IssuedNodeCert};
 pub use capability::{attenuate_capability, sign_capability, verify_capability};
 pub use identity::NodeIdentity;
 pub use tls::{
-    build_quinn_client_config, build_quinn_enroll_client_config, build_quinn_server_config,
-    ensure_crypto_provider, extract_peer_node_id,
+    build_cas_tls_client_config, build_cas_tls_server_config, build_quinn_client_config,
+    build_quinn_enroll_client_config, build_quinn_server_config, ensure_crypto_provider,
+    extract_peer_node_id,
 };
 pub use token::{JoinToken, generate_join_token, parse_join_token};
 

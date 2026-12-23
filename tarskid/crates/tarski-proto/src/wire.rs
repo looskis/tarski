@@ -3,11 +3,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::ids::{ClusterId, JobId, NodeId, TenantId};
+use crate::ids::{ClusterId, Digest, JobId, NodeId, SnapId, TenantId, WorkspaceId};
 use crate::meta::{
-    JobChannel, JobRecord, MetaCommand, MetaResponse, NodeProfile, RaftNodeInfo, RaftRole,
+    JobChannel, JobRecord, MetaCommand, MetaResponse, NodeProfile, OsKind, RaftNodeInfo, RaftRole,
     TenantRecord,
 };
+use crate::storage::{
+    BlobManifest, CasBlobInfo, CasPullResult, WorkspaceDiffEntry, WorkspaceManifest,
+    WorkspaceMergeResult, WorkspaceRecord, WorkspaceSnapRecord, WorkspaceSyncResult,
+};
+use crate::telemetry::{FabricPlan, NodeTelemetry};
 
 /// ALPN for authenticated peer-to-peer control, Raft, telemetry, and workspace negotiation.
 pub const ALPN_CTRL: &[u8] = b"tarski-ctrl/1";
@@ -95,16 +100,45 @@ pub struct EnrollResponse {
     pub assigned_role: RaftRole,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsApplySyncRequest {
+    pub workspace: WorkspaceRecord,
+    pub snap: WorkspaceSnapRecord,
+    pub manifest: WorkspaceManifest,
+    pub source_node: NodeId,
+    pub source_cas_addr: String,
+}
+
 /// Authenticated peer-to-peer control RPCs sent over `tarski-ctrl/1` QUIC streams.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PeerRpcRequest {
-    Ping { from: NodeId },
+    Ping {
+        from: NodeId,
+    },
     RaftAppendEntries(Vec<u8>),
     RaftVote(Vec<u8>),
     RaftPreVote(Vec<u8>),
     RaftInstallSnapshot(Vec<u8>),
-    RevokeBroadcast { rev_epoch: u64 },
+    RevokeBroadcast {
+        rev_epoch: u64,
+    },
     ForwardMetaWrite(MetaCommand),
+    /// Soft-state physics telemetry heartbeat (never written to Raft).
+    TelemetryGossip(Box<NodeTelemetry>),
+    /// Batch CAS chunk/blob existence probe + peer's `tarski-cas/1` bulk TCP address.
+    CasStatDigests {
+        digests: Vec<Digest>,
+    },
+    /// Fetch a `BlobManifest` by its manifest digest.
+    CasGetManifest {
+        manifest_digest: Digest,
+    },
+    /// Fetch a `WorkspaceManifest` by its manifest digest.
+    WsGetManifest {
+        manifest_digest: Digest,
+    },
+    /// Instruct a peer to pull missing FastCDC chunks over `tarski-cas/1` and hydrate a CoW snapshot.
+    WsApplySync(Box<WsApplySyncRequest>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +151,17 @@ pub enum PeerRpcResponse {
     RaftReply(Vec<u8>),
     Ack,
     MetaWriteResult(Result<MetaResponse, String>),
+    CasHaveDigests {
+        present: Vec<Digest>,
+        cas_addr: String,
+    },
+    CasManifest(Option<BlobManifest>),
+    WsManifest(Option<WorkspaceManifest>),
+    WsSyncApplied {
+        chunks_fetched: u32,
+        chunks_skipped: u32,
+        bytes_fetched: u64,
+    },
     Error(String),
 }
 
@@ -126,6 +171,7 @@ pub struct ClusterStatus {
     pub node_name: String,
     pub cluster_id: ClusterId,
     pub ctrl_addr: String,
+    pub cas_addr: String,
     pub raft_state: String,
     pub leader_id: Option<NodeId>,
     pub current_term: u64,
@@ -134,6 +180,7 @@ pub struct ClusterStatus {
     pub voters: Vec<NodeId>,
     pub learners: Vec<NodeId>,
     pub nodes: Vec<RaftNodeInfo>,
+    pub telemetry: Vec<NodeTelemetry>,
     pub rss_kib: Option<u64>,
 }
 
@@ -179,6 +226,67 @@ pub enum LocalRequest {
     RevokeEpoch {
         reason: String,
     },
+    // --- M1.2 Fabric ---
+    FabricPlan,
+    FabricTune {
+        iface: String,
+        irq_cpus: String,
+        peer_os: Option<OsKind>,
+        gpu_mem_limit_pct: Option<u8>,
+        apply: bool,
+    },
+    // --- M1.3 CAS ---
+    CasImport {
+        path: String,
+        slug: Option<String>,
+    },
+    CasList,
+    CasPull {
+        target: String,
+        from_node: Option<NodeId>,
+        materialize_path: Option<String>,
+    },
+    // --- M1.4 CoW Workspaces ---
+    WsCreate {
+        tenant_id: TenantId,
+        name: String,
+        from_dir: Option<String>,
+    },
+    WsList {
+        tenant_id: Option<TenantId>,
+    },
+    WsPath {
+        ws_id: WorkspaceId,
+    },
+    WsSnapshot {
+        ws_id: WorkspaceId,
+        label: String,
+    },
+    WsListSnapshots {
+        ws_id: WorkspaceId,
+    },
+    WsFork {
+        ws_id: WorkspaceId,
+        snap_id: Option<SnapId>,
+        new_name: String,
+    },
+    WsDiff {
+        ws_id: WorkspaceId,
+        snap_a: SnapId,
+        snap_b: SnapId,
+    },
+    WsSync {
+        ws_id: WorkspaceId,
+        target_node: NodeId,
+    },
+    WsMerge {
+        src_ws: WorkspaceId,
+        dst_ws: WorkspaceId,
+    },
+    WsRollback {
+        ws_id: WorkspaceId,
+        snap_id: SnapId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +307,22 @@ pub enum LocalResponse {
     Revoked {
         rev_epoch: u64,
     },
+    FabricPlan(FabricPlan),
+    FabricTuneResult {
+        commands: Vec<String>,
+        applied: bool,
+    },
+    CasImported(CasBlobInfo),
+    CasBlobs(Vec<CasBlobInfo>),
+    CasPulled(CasPullResult),
+    Workspace(WorkspaceRecord),
+    Workspaces(Vec<WorkspaceRecord>),
+    WorkspacePath(String),
+    WorkspaceSnap(WorkspaceSnapRecord),
+    WorkspaceSnaps(Vec<WorkspaceSnapRecord>),
+    WorkspaceDiff(Vec<WorkspaceDiffEntry>),
+    WorkspaceSynced(WorkspaceSyncResult),
+    WorkspaceMerged(WorkspaceMergeResult),
     Error(String),
 }
 

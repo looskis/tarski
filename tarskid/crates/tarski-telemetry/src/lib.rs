@@ -1,0 +1,189 @@
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+use tarski_proto::{NodeId, NodeTelemetry, StormState};
+
+/// Compute the 4-state physics-aware storm backpressure state (RFC-0001 §6.3).
+pub fn compute_storm_state(
+    mem_avail_mib: u64,
+    psi_mem_some_avg10: f32,
+    psi_mem_full_avg10: f32,
+    max_temp_c: Option<f32>,
+    thermal_pressure: &str,
+) -> StormState {
+    let temp = max_temp_c.unwrap_or(0.0);
+    if temp >= 88.0 || mem_avail_mib < 512 || thermal_pressure == "critical" {
+        return StormState::Red;
+    }
+    if temp >= 83.0
+        || psi_mem_full_avg10 > 2.0
+        || mem_avail_mib < 1024
+        || thermal_pressure == "serious"
+    {
+        return StormState::Orange;
+    }
+    if temp >= 78.0
+        || psi_mem_some_avg10 >= 5.0
+        || mem_avail_mib < 2048
+        || thermal_pressure == "fair"
+    {
+        return StormState::Yellow;
+    }
+    StormState::Green
+}
+
+/// Collect live hardware physics telemetry for the local host (macOS or Linux).
+pub fn collect_local_telemetry(node_id: NodeId) -> NodeTelemetry {
+    #[cfg(target_os = "macos")]
+    {
+        macos::collect(node_id)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::collect(node_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        NodeTelemetry {
+            node_id,
+            ts_ms: tarski_proto::now_unix_ms(),
+            mem_total_mib: 0,
+            mem_avail_mib: 0,
+            psi_mem_some_avg10: 0.0,
+            psi_mem_full_avg10: 0.0,
+            vram_limit_pct: None,
+            vram_budget_mib: 0,
+            temp_soc_c: None,
+            temp_vrm_c: None,
+            temp_nvme_c: None,
+            thermal_pressure: "nominal".into(),
+            fan_rpm: None,
+            cpu_load_1m: 0.0,
+            links: Vec::new(),
+            storm_state: StormState::Green,
+            daemon_rss_kib: current_rss_kib(),
+        }
+    }
+}
+
+/// Best-effort current process resident memory in KiB.
+pub fn current_rss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Parse Linux `/proc/pressure/memory` text into `(some_avg10, full_avg10)`.
+pub fn parse_linux_psi(text: &str) -> (f32, f32) {
+    let mut some = 0.0f32;
+    let mut full = 0.0f32;
+    for line in text.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix("avg10=")
+                && let Ok(parsed) = val.parse::<f32>()
+            {
+                if line.starts_with("some ") {
+                    some = parsed;
+                } else if line.starts_with("full ") {
+                    full = parsed;
+                }
+            }
+        }
+    }
+    (some, full)
+}
+
+/// Parse Linux `/proc/meminfo` text into `(total_mib, avail_mib)`.
+pub fn parse_linux_meminfo(text: &str) -> (u64, u64) {
+    let mut total_kib = 0u64;
+    let mut avail_kib = 0u64;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:")
+            && let Some(num) = rest.split_whitespace().next()
+        {
+            total_kib = num.parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:")
+            && let Some(num) = rest.split_whitespace().next()
+        {
+            avail_kib = num.parse().unwrap_or(0);
+        }
+    }
+    (total_kib / 1024, avail_kib / 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storm_state_matches_rfc_thresholds() {
+        assert_eq!(
+            compute_storm_state(8192, 0.5, 0.0, Some(62.0), "nominal"),
+            StormState::Green
+        );
+        assert_eq!(
+            compute_storm_state(1800, 1.0, 0.0, Some(70.0), "nominal"),
+            StormState::Yellow
+        );
+        assert_eq!(
+            compute_storm_state(4096, 6.5, 0.0, Some(79.0), "nominal"),
+            StormState::Yellow
+        );
+        assert_eq!(
+            compute_storm_state(4096, 8.0, 3.1, Some(84.0), "nominal"),
+            StormState::Orange
+        );
+        assert_eq!(
+            compute_storm_state(4096, 0.0, 0.0, Some(88.5), "nominal"),
+            StormState::Red
+        );
+        assert_eq!(
+            compute_storm_state(400, 0.0, 0.0, Some(50.0), "nominal"),
+            StormState::Red
+        );
+        assert_eq!(
+            compute_storm_state(8192, 0.0, 0.0, None, "serious"),
+            StormState::Orange
+        );
+    }
+
+    #[test]
+    fn linux_parsers_and_local_collector_work() {
+        let psi = "some avg10=4.25 avg60=1.00 avg300=0.50 total=123\nfull avg10=0.75 avg60=0.20 avg300=0.10 total=45\n";
+        assert_eq!(parse_linux_psi(psi), (4.25, 0.75));
+
+        let mem = "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:   12288000 kB\n";
+        assert_eq!(parse_linux_meminfo(mem), (16000, 12000));
+
+        let t = collect_local_telemetry(NodeId::from_bytes([0x01; 32]));
+        assert!(t.mem_total_mib > 0, "expected real host mem_total_mib > 0");
+        assert!(t.ts_ms > 0);
+    }
+}
