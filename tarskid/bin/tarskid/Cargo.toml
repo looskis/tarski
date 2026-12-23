@@ -1,0 +1,22 @@
+[package]
+name = "tarskid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+openraft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tarski-auth.workspace = true
+tarski-meta.workspace = true
+tarski-net.workspace = true
+tarski-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

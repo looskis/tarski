@@ -1,0 +1,19 @@
+[package]
+name = "tarski-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+openraft.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tarski-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
