@@ -11,8 +11,8 @@ For changes that benefit Omarchy users on any hardware, contribute to the owning
 The [source pin](../upstream/omarchy.json) records the stable tag, exact commit, and ordered patch list. To try the latest release without changing the pin, use a fresh directory:
 
 ```sh
-python3 tools/omarchy.py status
-python3 tools/omarchy.py prepare build/omarchy-latest --latest --first-run-only
+cargo run --manifest-path tarskid/Cargo.toml --bin tarski -- upstream omarchy status
+cargo run --manifest-path tarskid/Cargo.toml --bin tarski -- upstream omarchy prepare build/omarchy-latest --latest --first-run-only
 bash build/omarchy-latest/test/shell.d/first-run-test.sh
 git -C build/omarchy-latest diff --cached
 ```

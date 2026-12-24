@@ -2,7 +2,10 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static CGROUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use tarski_proto::{ExecRequest, PriorityClass};
 use tokio::process::Command;
@@ -134,7 +137,8 @@ fn create_job_cgroup(req: &ExecRequest) -> Option<PathBuf> {
     if !parent.exists() && std::fs::create_dir_all(&parent).is_err() {
         return None;
     }
-    let cg = parent.join(format!("job-{}", tarski_proto::now_unix_ms()));
+    let seq = CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cg = parent.join(format!("job-{}-{seq}", tarski_proto::now_unix_ms()));
     if std::fs::create_dir(&cg).is_err() {
         return None;
     }

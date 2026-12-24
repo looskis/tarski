@@ -5,7 +5,7 @@ on:
     paths:
       - upstream/omarchy.json
       - patches/omarchy/**
-      - tools/omarchy.py
+      - tarskid/bin/tarski/src/upstream.rs
       - .github/workflows/omarchy-source.yml
   schedule:
     - cron: '17 14 * * 1'
@@ -22,15 +22,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build native Rust tarski CLI
+        run: cargo build --manifest-path tarskid/Cargo.toml --bin tarski
       - name: Prepare the pinned source for a pull request or the latest release for a periodic check
         shell: bash
         run: |
+          TARSKI_BIN="tarskid/target/debug/tarski"
           args=()
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-            python3 tools/omarchy.py status | tee -a "$GITHUB_STEP_SUMMARY"
+            "$TARSKI_BIN" upstream omarchy status | tee -a "$GITHUB_STEP_SUMMARY"
             args+=(--latest)
           fi
-          python3 tools/omarchy.py prepare "$RUNNER_TEMP/omarchy" --first-run-only "${args[@]}"
+          "$TARSKI_BIN" upstream omarchy prepare "$RUNNER_TEMP/omarchy" --first-run-only "${args[@]}"
           git -C "$RUNNER_TEMP/omarchy" show -s --format='Tested upstream commit %H' HEAD >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise first-run service handling
         run: bash "$RUNNER_TEMP/omarchy/test/shell.d/first-run-test.sh"

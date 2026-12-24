@@ -36,7 +36,7 @@ All four planes run inside a single statically linkable Rust binary (`tarskid/`,
 
 ### 1. Run the `tarskid` Rust Workspace & Live 2-Node Cluster (macOS or Linux)
 
-Requires Rust (`cargo`), Git, and Python 3.
+Requires Rust (`cargo`), Git, and a C11 compiler (`cc`). Zero Python dependency.
 
 ```sh
 git clone https://github.com/looskis/tarski.git
@@ -79,9 +79,17 @@ See **[M6 Mac mini Installation Guide](docs/m6-mini-install.md)** for 2-node 40 
 `tarski-core` has **zero requirement on Omarchy or any desktop environment**. If you want to prepare Tarski’s pinned Omarchy source checkout as an optional Workstation desktop UI:
 
 ```sh
-python3 tools/omarchy.py status
-python3 tools/omarchy.py prepare build/omarchy-pinned --first-run-only
+tarski upstream omarchy status
+tarski upstream omarchy prepare build/omarchy-pinned --first-run-only
 bash build/omarchy-pinned/test/shell.d/first-run-test.sh
+```
+
+### 4. Multi-Node Distributed CI Runner (100% Native Rust)
+
+Run parallel DAG CI pipelines across healthy cluster nodes using physics-aware placement, O(1) Btrfs/APFS CoW workspace forks, FastCDC delta sync over 40 Gbps USB4, and Landlock+cgroupv2 / KVM microVM sandboxes:
+
+```sh
+tarski ci run --pipeline tools/ci-sample-pipeline.json --from-dir . --show-output
 ```
 
 ---

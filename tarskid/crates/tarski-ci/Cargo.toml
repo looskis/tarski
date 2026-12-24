@@ -1,0 +1,15 @@
+[package]
+name = "tarski-ci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tarski-proto.workspace = true
+tarski-sched.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
