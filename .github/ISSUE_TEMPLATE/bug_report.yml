@@ -1,0 +1,26 @@
+name: Bug Report
+description: Report a bug in tarskid, the tarski CLI, OS scripts, or hardware integration
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., M6 Linux 7.3.0 / macOS arm64, commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps & logs
+      description: Commands run and sanitized log output (no private IPs or tokens).
+    validations:
+      required: true

@@ -177,7 +177,8 @@ struct DaemonState {
 impl DaemonState {
     fn sync_rev_epoch_from_store(&self) -> u64 {
         let store_epoch = self.meta.reader().rev_epoch().unwrap_or(1);
-        self.cached_rev_epoch.fetch_max(store_epoch, Ordering::SeqCst);
+        self.cached_rev_epoch
+            .fetch_max(store_epoch, Ordering::SeqCst);
         self.cached_rev_epoch.load(Ordering::SeqCst)
     }
 
@@ -195,7 +196,11 @@ impl DaemonState {
                     .ok_or_else(|| format!("leader {} address unknown", leader_id.short()))?;
                 match self
                     .mesh
-                    .call_peer(leader_id, &leader_addr, PeerRpcRequest::ForwardMetaWrite(cmd))
+                    .call_peer(
+                        leader_id,
+                        &leader_addr,
+                        PeerRpcRequest::ForwardMetaWrite(cmd),
+                    )
                     .await
                 {
                     Ok(PeerRpcResponse::MetaWriteResult(res)) => res,
@@ -292,7 +297,10 @@ impl DaemonState {
         }
     }
 
-    async fn fetch_ws_manifest_anywhere(&self, digest: Digest) -> Result<WorkspaceManifest, String> {
+    async fn fetch_ws_manifest_anywhere(
+        &self,
+        digest: Digest,
+    ) -> Result<WorkspaceManifest, String> {
         if let Ok(Some(m)) = self.cas.get_ws_manifest(digest) {
             return Ok(m);
         }
@@ -463,7 +471,10 @@ impl DaemonState {
             let dir = self.ws.live_dir(ws.tenant_id, ws.id);
             (dir, Some(ws))
         } else {
-            let fallback = self.data_dir.join("exec_scratch").join(req.tenant_id.to_string());
+            let fallback = self
+                .data_dir
+                .join("exec_scratch")
+                .join(req.tenant_id.to_string());
             std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
             (fallback, None)
         };
@@ -700,7 +711,11 @@ impl DaemonState {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        let models = self.meta.reader().list_models().map_err(|e| e.to_string())?;
+        let models = self
+            .meta
+            .reader()
+            .list_models()
+            .map_err(|e| e.to_string())?;
 
         let mut by_digest: HashMap<Digest, CasBlobInfo> = HashMap::new();
         for m in models {
@@ -759,7 +774,11 @@ impl DaemonState {
         }
 
         let mut out: Vec<CasBlobInfo> = by_digest.into_values().collect();
-        out.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.manifest_digest.cmp(&b.manifest_digest)));
+        out.sort_by(|a, b| {
+            a.slug
+                .cmp(&b.slug)
+                .then(a.manifest_digest.cmp(&b.manifest_digest))
+        });
         Ok(out)
     }
 
@@ -774,9 +793,7 @@ impl DaemonState {
         } else if let Ok(Some(m)) = self.meta.reader().get_model_by_slug(target) {
             (m.manifest_digest, Some(m.slug))
         } else {
-            return Err(format!(
-                "unknown CAS digest or model slug '{target}'"
-            ));
+            return Err(format!("unknown CAS digest or model slug '{target}'"));
         };
 
         // Already cached locally?
@@ -786,7 +803,8 @@ impl DaemonState {
                 .get_blob_manifest(manifest_digest)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "local manifest missing".to_string())?;
-            let mat = self.maybe_materialize(manifest_digest, matched_slug.as_deref(), materialize_path)?;
+            let mat =
+                self.maybe_materialize(manifest_digest, matched_slug.as_deref(), materialize_path)?;
             return Ok(CasPullResult {
                 manifest_digest,
                 total_bytes: m.total_bytes,
@@ -908,7 +926,10 @@ impl DaemonState {
             origin_node: self.cfg.node_id,
             created_at_ms: now_unix_ms(),
         };
-        match self.write_or_forward(MetaCommand::RecordSnapshot(rec.clone())).await {
+        match self
+            .write_or_forward(MetaCommand::RecordSnapshot(rec.clone()))
+            .await
+        {
             Ok(MetaResponse::Snapshot(s)) => Ok((s, manifest)),
             Ok(other) => Err(format!("unexpected snapshot reply: {other:?}")),
             Err(e) => Err(e),
@@ -971,10 +992,12 @@ impl DaemonState {
                     Err(e) => LocalResponse::Error(e),
                 }
             }
-            LocalRequest::PromoteVoter { node_id } => match self.meta.promote_voter(node_id).await {
-                Ok(()) => LocalResponse::Ok,
-                Err(e) => LocalResponse::Error(e.to_string()),
-            },
+            LocalRequest::PromoteVoter { node_id } => {
+                match self.meta.promote_voter(node_id).await {
+                    Ok(()) => LocalResponse::Ok,
+                    Err(e) => LocalResponse::Error(e.to_string()),
+                }
+            }
             LocalRequest::CreateTenant {
                 name,
                 quota_vram_mib,
@@ -989,7 +1012,10 @@ impl DaemonState {
                     priority_weight,
                     created_at_ms: now_unix_ms(),
                 };
-                match self.write_or_forward(MetaCommand::UpsertTenant(record)).await {
+                match self
+                    .write_or_forward(MetaCommand::UpsertTenant(record))
+                    .await
+                {
                     Ok(MetaResponse::Tenant(t)) => LocalResponse::Tenant(t),
                     Ok(other) => LocalResponse::Error(format!("unexpected response: {other:?}")),
                     Err(e) => LocalResponse::Error(e),
@@ -1092,7 +1118,11 @@ impl DaemonState {
                 let nodes = self.meta.reader().list_nodes().unwrap_or_default();
                 let forward = nodes.len() >= 3;
                 let detected_peer_os = peer_os.or_else(|| {
-                    if self.all_peer_nodes().iter().any(|n| n.profile.os == OsKind::MacOs) {
+                    if self
+                        .all_peer_nodes()
+                        .iter()
+                        .any(|n| n.profile.os == OsKind::MacOs)
+                    {
                         Some(OsKind::MacOs)
                     } else {
                         Some(OsKind::TarskiLinux)
@@ -1159,7 +1189,9 @@ impl DaemonState {
                         chunk_count: manifest.chunks.len() as u32,
                         created_at_ms: now_unix_ms(),
                     };
-                    if let Err(e) = self.write_or_forward(MetaCommand::RegisterModel(model_rec)).await
+                    if let Err(e) = self
+                        .write_or_forward(MetaCommand::RegisterModel(model_rec))
+                        .await
                     {
                         return LocalResponse::Error(e);
                     }
@@ -1182,7 +1214,10 @@ impl DaemonState {
                 target,
                 from_node,
                 materialize_path,
-            } => match self.handle_cas_pull(&target, from_node, materialize_path).await {
+            } => match self
+                .handle_cas_pull(&target, from_node, materialize_path)
+                .await
+            {
                 Ok(res) => LocalResponse::CasPulled(res),
                 Err(e) => LocalResponse::Error(e),
             },
@@ -1231,11 +1266,12 @@ impl DaemonState {
                 }
                 LocalResponse::Workspace(rec)
             }
-            LocalRequest::WsList { tenant_id } => match self.meta.reader().list_workspaces(tenant_id)
-            {
-                Ok(list) => LocalResponse::Workspaces(list),
-                Err(e) => LocalResponse::Error(e.to_string()),
-            },
+            LocalRequest::WsList { tenant_id } => {
+                match self.meta.reader().list_workspaces(tenant_id) {
+                    Ok(list) => LocalResponse::Workspaces(list),
+                    Err(e) => LocalResponse::Error(e.to_string()),
+                }
+            }
             LocalRequest::WsPath { ws_id } => match self.meta.reader().get_workspace(ws_id) {
                 Ok(Some(ws)) => {
                     let p = self.ws.live_dir(ws.tenant_id, ws.id);
@@ -1247,7 +1283,9 @@ impl DaemonState {
             LocalRequest::WsSnapshot { ws_id, label } => {
                 let ws = match self.meta.reader().get_workspace(ws_id) {
                     Ok(Some(w)) => w,
-                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("workspace {ws_id} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 match self.snapshot_ws_internal(&ws, label).await {
@@ -1268,7 +1306,9 @@ impl DaemonState {
             } => {
                 let src_ws = match self.meta.reader().get_workspace(ws_id) {
                     Ok(Some(w)) => w,
-                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("workspace {ws_id} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 let chosen_snap = snap_id.or(src_ws.head_snap_id);
@@ -1311,12 +1351,16 @@ impl DaemonState {
             } => {
                 let sa = match self.meta.reader().get_snapshot(snap_a) {
                     Ok(Some(s)) => s,
-                    Ok(None) => return LocalResponse::Error(format!("snapshot {snap_a} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("snapshot {snap_a} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 let sb = match self.meta.reader().get_snapshot(snap_b) {
                     Ok(Some(s)) => s,
-                    Ok(None) => return LocalResponse::Error(format!("snapshot {snap_b} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("snapshot {snap_b} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 let ma = match self.fetch_ws_manifest_anywhere(sa.manifest_digest).await {
@@ -1338,19 +1382,25 @@ impl DaemonState {
             LocalRequest::WsMerge { src_ws, dst_ws } => {
                 let src = match self.meta.reader().get_workspace(src_ws) {
                     Ok(Some(w)) => w,
-                    Ok(None) => return LocalResponse::Error(format!("workspace {src_ws} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("workspace {src_ws} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 let dst = match self.meta.reader().get_workspace(dst_ws) {
                     Ok(Some(w)) => w,
-                    Ok(None) => return LocalResponse::Error(format!("workspace {dst_ws} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("workspace {dst_ws} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 let Some(src_sid) = src.head_snap_id else {
                     return LocalResponse::Error("source workspace has no snapshot yet".into());
                 };
                 let Some(dst_sid) = dst.head_snap_id else {
-                    return LocalResponse::Error("destination workspace has no snapshot yet".into());
+                    return LocalResponse::Error(
+                        "destination workspace has no snapshot yet".into(),
+                    );
                 };
                 let lca_snap = find_lca_snapshot(src_sid, dst_sid, |id| {
                     self.meta.reader().get_snapshot(id).ok().flatten()
@@ -1364,11 +1414,17 @@ impl DaemonState {
                     Ok(Some(s)) => s,
                     _ => return LocalResponse::Error("destination snapshot record missing".into()),
                 };
-                let src_m = match self.fetch_ws_manifest_anywhere(src_snap.manifest_digest).await {
+                let src_m = match self
+                    .fetch_ws_manifest_anywhere(src_snap.manifest_digest)
+                    .await
+                {
                     Ok(m) => m,
                     Err(e) => return LocalResponse::Error(e),
                 };
-                let dst_m = match self.fetch_ws_manifest_anywhere(dst_snap.manifest_digest).await {
+                let dst_m = match self
+                    .fetch_ws_manifest_anywhere(dst_snap.manifest_digest)
+                    .await
+                {
                     Ok(m) => m,
                     Err(e) => return LocalResponse::Error(e),
                 };
@@ -1386,14 +1442,7 @@ impl DaemonState {
                 let cas = self.cas.clone();
                 let tid = dst.tenant_id;
                 let merge_out = tokio::task::spawn_blocking(move || {
-                    ws_eng.apply_three_way_merge(
-                        base_m.as_ref(),
-                        &src_m,
-                        &dst_m,
-                        tid,
-                        dst_ws,
-                        &cas,
-                    )
+                    ws_eng.apply_three_way_merge(base_m.as_ref(), &src_m, &dst_m, tid, dst_ws, &cas)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -1428,7 +1477,9 @@ impl DaemonState {
             LocalRequest::WsRollback { ws_id, snap_id } => {
                 let mut ws = match self.meta.reader().get_workspace(ws_id) {
                     Ok(Some(w)) => w,
-                    Ok(None) => return LocalResponse::Error(format!("workspace {ws_id} not found")),
+                    Ok(None) => {
+                        return LocalResponse::Error(format!("workspace {ws_id} not found"));
+                    }
                     Err(e) => return LocalResponse::Error(e.to_string()),
                 };
                 let ws_eng = self.ws.clone();
@@ -1442,7 +1493,10 @@ impl DaemonState {
                 }
                 ws.head_snap_id = Some(snap_id);
                 ws.updated_at_ms = now_unix_ms();
-                match self.write_or_forward(MetaCommand::UpsertWorkspace(ws)).await {
+                match self
+                    .write_or_forward(MetaCommand::UpsertWorkspace(ws))
+                    .await
+                {
                     Ok(MetaResponse::Workspace(w)) => LocalResponse::Workspace(w),
                     Ok(other) => {
                         LocalResponse::Error(format!("unexpected rollback reply: {other:?}"))
@@ -1640,7 +1694,12 @@ impl DaemonHandle {
         if cfg.bootstrap_single_node {
             let metrics = meta.metrics();
             let already_bootstrapped = metrics.last_log_index.is_some()
-                || metrics.membership_config.membership().nodes().next().is_some();
+                || metrics
+                    .membership_config
+                    .membership()
+                    .nodes()
+                    .next()
+                    .is_some();
             if !already_bootstrapped {
                 let mut profile = NodeProfile::detect_local(cfg.role);
                 profile.cow_fs = ws.backend_kind();

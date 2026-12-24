@@ -25,8 +25,8 @@ impl NodeIdentity {
 
     /// Load an Ed25519 identity from PKCS#8 PEM.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, AuthError> {
-        let signing_key = SigningKey::from_pkcs8_pem(pem)
-            .map_err(|e| AuthError::KeyParse(e.to_string()))?;
+        let signing_key =
+            SigningKey::from_pkcs8_pem(pem).map_err(|e| AuthError::KeyParse(e.to_string()))?;
         let verifying: VerifyingKey = signing_key.verifying_key();
         let node_id = NodeId::from_bytes(verifying.to_bytes());
         Ok(Self {

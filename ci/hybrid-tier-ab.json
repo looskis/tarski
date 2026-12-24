@@ -11,7 +11,7 @@
       "cmd": [
         "/bin/sh",
         "-ec",
-        "uname -srm && test -f tools/ci-kvm-pipeline.json && echo KVM_ISOLATED_OK > .kvm-a.txt && cat .kvm-a.txt"
+        "uname -srm && test -f ci/hybrid-tier-ab.json && echo KVM_ISOLATED_OK > .kvm-a.txt && cat .kvm-a.txt"
       ],
       "mem_mib": 512,
       "timeout_secs": 30

@@ -92,7 +92,9 @@ mod tests {
         let mut original = Vec::with_capacity(2 * 1024 * 1024);
         let mut x: u64 = 0x1234_5678_9ABC_DEF0;
         for _ in 0..(2 * 1024 * 1024 / 8) {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             original.extend_from_slice(&x.to_le_bytes());
         }
 

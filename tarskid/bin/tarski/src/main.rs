@@ -175,7 +175,10 @@ impl From<OfflineModelClassArg> for OfflineModelClass {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "tarski", about = "Tarski OS cluster, CAS, CoW workspace & swarm CLI")]
+#[command(
+    name = "tarski",
+    about = "Tarski OS cluster, CAS, CoW workspace & swarm CLI"
+)]
 struct Cli {
     /// Path to local tarskid Unix socket.
     #[arg(
@@ -464,10 +467,7 @@ enum WsCmd {
         dst_ws: WorkspaceId,
     },
     /// Atomically roll back a workspace's live directory to an earlier snapshot.
-    Rollback {
-        ws_id: WorkspaceId,
-        snap_id: SnapId,
-    },
+    Rollback { ws_id: WorkspaceId, snap_id: SnapId },
 }
 
 #[derive(Debug, Subcommand)]
@@ -574,7 +574,9 @@ enum JobCmd {
         #[arg(long, value_enum, default_value = "text")]
         channel: ChannelArg,
     },
-    Inspect { job_id: JobId },
+    Inspect {
+        job_id: JobId,
+    },
     List {
         #[arg(long)]
         tenant: Option<String>,
@@ -715,13 +717,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 model_class,
                 usable_ram_gib,
             } => {
-                let budget = check_memory_budget(
-                    nodes,
-                    model_gib,
-                    model_class.into(),
-                    usable_ram_gib,
-                    1.2,
-                );
+                let budget =
+                    check_memory_budget(nodes, model_gib, model_class.into(), usable_ram_gib, 1.2);
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&budget).map_err(|e| e.to_string())?
@@ -1293,7 +1290,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "Merged {} -> {} (lca={:?}, merged_snap={:?})",
                 r.src_ws, r.dst_ws, r.lca_snap, r.merged_snap
             );
-            println!("  applied ({}): {:?}", r.applied_files.len(), r.applied_files);
+            println!(
+                "  applied ({}): {:?}",
+                r.applied_files.len(),
+                r.applied_files
+            );
             if !r.conflicts.is_empty() {
                 println!("  CONFLICTS ({}):", r.conflicts.len());
                 for c in &r.conflicts {
@@ -1371,11 +1372,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         LocalResponse::InferReplied(r) => {
             println!(
                 "[pool={} model={} {}ms {:.1}tok/s kv_erased={}]",
-                r.pool_id,
-                r.model,
-                r.elapsed_ms,
-                r.tok_per_sec,
-                r.slot_erased_for_tenant_isolation
+                r.pool_id, r.model, r.elapsed_ms, r.tok_per_sec, r.slot_erased_for_tenant_isolation
             );
             println!("{}", r.content);
         }
@@ -1398,7 +1395,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                 eprint!("{}", r.stderr);
             }
             if r.exit_code != 0 {
-                return Err(format!("sandboxed command exited with status {}", r.exit_code));
+                return Err(format!(
+                    "sandboxed command exited with status {}",
+                    r.exit_code
+                ));
             }
         }
         LocalResponse::SchedSnapshot(snaps) => {

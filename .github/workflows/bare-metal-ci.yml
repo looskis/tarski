@@ -1,0 +1,54 @@
+name: Bare-Metal M6 Rack CI (Tarski Distributed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pipeline:
+        description: 'Tarski CI pipeline manifest to execute across the M6 cluster'
+        required: true
+        default: 'ci/hybrid-tier-ab.json'
+        type: choice
+        options:
+          - ci/portable-tier-a.json
+          - ci/hybrid-tier-ab.json
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  tarski-cluster-ci:
+    name: M6 USB4 Cluster (${{ inputs.pipeline || 'ci/hybrid-tier-ab.json' }})
+    # Security gate: only run bare-metal hardware CI on manual dispatch or when a maintainer
+    # explicitly applies the `run-hardware-ci` label to a PR.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.label.name == 'run-hardware-ci')
+    runs-on: [self-hosted, linux, ARM64, tarski-m6]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify live Tarski OS cluster & USB4 RDMA quorum
+        run: |
+          export TARSKI_SOCKET="${TARSKI_SOCKET:-/var/lib/tarski/tarskid.sock}"
+          tarski status
+          tarski sched
+      - name: Run native Rust distributed CI across the M6 cluster
+        env:
+          PIPELINE: ${{ inputs.pipeline || 'ci/hybrid-tier-ab.json' }}
+        run: |
+          export TARSKI_SOCKET="${TARSKI_SOCKET:-/var/lib/tarski/tarskid.sock}"
+          mkdir -p "$RUNNER_TEMP/tarski-ci"
+          {
+            echo "## Tarski Bare-Metal Distributed CI (\`${PIPELINE}\`)"
+            echo '```text'
+            tarski ci run \
+              --pipeline "${PIPELINE}" \
+              --from-dir "$GITHUB_WORKSPACE" \
+              --show-output \
+              --report-json "$RUNNER_TEMP/tarski-ci/report.json"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

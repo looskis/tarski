@@ -126,8 +126,13 @@ async fn handle_http_conn(
 
     if content_len > 8 * 1024 * 1024 {
         let mut w = reader.into_inner();
-        return write_http_json(&mut w, 413, "Payload Too Large", r#"{"error":"body too large"}"#)
-            .await;
+        return write_http_json(
+            &mut w,
+            413,
+            "Payload Too Large",
+            r#"{"error":"body too large"}"#,
+        )
+        .await;
     }
 
     let mut body = vec![0u8; content_len];
@@ -168,7 +173,8 @@ async fn handle_http_conn(
             let parsed: serde_json::Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
                 Err(e) => {
-                    let err = serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    let err =
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string();
                     return write_http_json(&mut stream, 400, "Bad Request", &err).await;
                 }
             };

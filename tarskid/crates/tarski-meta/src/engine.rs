@@ -159,11 +159,8 @@ impl MetaEngine {
     /// Promote an existing Learner node into the Raft Voter set (retaining existing learners).
     pub async fn promote_voter(&self, peer_id: NodeId) -> Result<(), MetaError> {
         let metrics = self.metrics();
-        let mut voters: BTreeSet<NodeId> = metrics
-            .membership_config
-            .membership()
-            .voter_ids()
-            .collect();
+        let mut voters: BTreeSet<NodeId> =
+            metrics.membership_config.membership().voter_ids().collect();
         voters.insert(peer_id);
         self.raft
             .change_membership(voters, true)
@@ -211,8 +208,7 @@ impl MetaEngine {
 
     /// Handle inbound CBOR-encoded `FullSnapshotRpc` from a peer over `tarski-ctrl/1`.
     pub async fn handle_install_snapshot_bytes(&self, raw: &[u8]) -> Result<Vec<u8>, MetaError> {
-        let req: FullSnapshotRpc =
-            decode_cbor(raw).map_err(|e| MetaError::Codec(e.to_string()))?;
+        let req: FullSnapshotRpc = decode_cbor(raw).map_err(|e| MetaError::Codec(e.to_string()))?;
         let snap = Snapshot {
             meta: req.meta,
             snapshot: Cursor::new(req.payload),
@@ -303,7 +299,10 @@ mod tests {
                 .await
                 .unwrap();
             eng.initialize_single_node(info.clone()).await.unwrap();
-            assert_eq!(eng.wait_for_leader(Duration::from_secs(5)).await, Some(node_id));
+            assert_eq!(
+                eng.wait_for_leader(Duration::from_secs(5)).await,
+                Some(node_id)
+            );
 
             eng.write(MetaCommand::UpsertTenant(TenantRecord {
                 id: tenant_id,
@@ -353,7 +352,10 @@ mod tests {
         let eng2 = MetaEngine::start(node_id, &meta_dir, Arc::new(NoopTransport))
             .await
             .unwrap();
-        assert_eq!(eng2.wait_for_leader(Duration::from_secs(5)).await, Some(node_id));
+        assert_eq!(
+            eng2.wait_for_leader(Duration::from_secs(5)).await,
+            Some(node_id)
+        );
         assert_eq!(eng2.reader().rev_epoch().unwrap(), 2);
         let tenants = eng2.reader().list_tenants().unwrap();
         assert_eq!(tenants.len(), 1);

@@ -125,7 +125,9 @@ impl RaftLogReader<TypeConfig> for SqliteLogReader {
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().map_err(io_err)?;
             let mut stmt = guard
-                .prepare("SELECT entry FROM raft_logs WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx ASC")
+                .prepare(
+                    "SELECT entry FROM raft_logs WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx ASC",
+                )
                 .map_err(io_err)?;
             let rows = stmt
                 .query_map(params![start, end], |row| row.get::<_, Vec<u8>>(0))
@@ -160,8 +162,7 @@ impl RaftLogStorage<TypeConfig> for SqliteLogStore {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().map_err(io_err)?;
-            let last_purged_log_id: Option<LogId> =
-                Self::read_meta(&guard, "last_purged")?;
+            let last_purged_log_id: Option<LogId> = Self::read_meta(&guard, "last_purged")?;
             let last_entry_bytes: Option<Vec<u8>> = guard
                 .query_row(
                     "SELECT entry FROM raft_logs ORDER BY idx DESC LIMIT 1",
@@ -226,7 +227,11 @@ impl RaftLogStorage<TypeConfig> for SqliteLogStore {
         .map_err(io_err)?
     }
 
-    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> Result<(), io::Error>
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: IOFlushed<TypeConfig>,
+    ) -> Result<(), io::Error>
     where
         I: IntoIterator<Item = Entry> + openraft::OptionalSend,
         I::IntoIter: openraft::OptionalSend,
@@ -281,7 +286,10 @@ impl RaftLogStorage<TypeConfig> for SqliteLogStore {
             match last_log_id {
                 Some(id) => {
                     guard
-                        .execute("DELETE FROM raft_logs WHERE idx > ?1", params![id.index as i64])
+                        .execute(
+                            "DELETE FROM raft_logs WHERE idx > ?1",
+                            params![id.index as i64],
+                        )
                         .map_err(io_err)?;
                 }
                 None => {

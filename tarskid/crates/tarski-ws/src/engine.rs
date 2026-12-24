@@ -548,7 +548,9 @@ mod tests {
 
         // Fork agent branch from s0.
         let ws_agent = WorkspaceId::new();
-        let live_agent = engine.fork_workspace(tid, ws_main, Some(s0), ws_agent).unwrap();
+        let live_agent = engine
+            .fork_workspace(tid, ws_main, Some(s0), ws_agent)
+            .unwrap();
         fs::write(live_agent.join("feature.rs"), b"pub fn hi() {}\n").unwrap();
         fs::write(live_agent.join("shared.txt"), b"agent_edit\n").unwrap();
         let s_agent = SnapId::new();
@@ -571,8 +573,14 @@ mod tests {
         assert_eq!(applied, vec!["feature.rs".to_string()]);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "shared.txt");
-        assert_eq!(fs::read(live_main.join("feature.rs")).unwrap(), b"pub fn hi() {}\n");
-        assert_eq!(fs::read(live_main.join("shared.txt")).unwrap(), b"main_edit\n");
+        assert_eq!(
+            fs::read(live_main.join("feature.rs")).unwrap(),
+            b"pub fn hi() {}\n"
+        );
+        assert_eq!(
+            fs::read(live_main.join("shared.txt")).unwrap(),
+            b"main_edit\n"
+        );
 
         // Rollback main to s0 -> feature.rs disappears and README.md returns to v1!
         engine.rollback(tid, ws_main, s0).unwrap();

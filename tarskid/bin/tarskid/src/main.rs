@@ -84,7 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  node_id:    {}", cfg.node_id);
             println!("  listen:     {}", cfg.listen_addr);
             println!("  data_dir:   {}", data_dir.display());
-            println!("Start daemon with: tarskid run --data-dir {}", data_dir.display());
+            println!(
+                "Start daemon with: tarskid run --data-dir {}",
+                data_dir.display()
+            );
         }
         Command::Join {
             data_dir,
@@ -99,7 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  node_id:    {}", cfg.node_id);
             println!("  raft_role:  {:?}", cfg.initial_raft_role);
             println!("  listen:     {}", cfg.listen_addr);
-            println!("Start daemon with: tarskid run --data-dir {}", data_dir.display());
+            println!(
+                "Start daemon with: tarskid run --data-dir {}",
+                data_dir.display()
+            );
         }
         Command::Run { data_dir, listen } => {
             let handle = DaemonHandle::start(&data_dir, listen.as_deref()).await?;

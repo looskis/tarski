@@ -108,7 +108,11 @@ impl NodeProfile {
         let engines = match (os, arch) {
             (OsKind::MacOs, ArchKind::Aarch64) => vec![EngineKind::Metal4],
             (OsKind::TarskiLinux, ArchKind::Aarch64) => {
-                vec![EngineKind::CpuSme2, EngineKind::VulkanG18G, EngineKind::DualAne]
+                vec![
+                    EngineKind::CpuSme2,
+                    EngineKind::VulkanG18G,
+                    EngineKind::DualAne,
+                ]
             }
             _ => vec![EngineKind::VulkanGeneric],
         };

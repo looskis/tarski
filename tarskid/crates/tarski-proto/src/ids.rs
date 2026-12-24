@@ -8,7 +8,10 @@ use uuid::Uuid;
 #[derive(Debug, Error)]
 pub enum IdError {
     #[error("invalid prefix: expected '{expected}', got '{actual}'")]
-    InvalidPrefix { expected: &'static str, actual: String },
+    InvalidPrefix {
+        expected: &'static str,
+        actual: String,
+    },
     #[error("invalid hex encoding: {0}")]
     InvalidHex(#[from] hex::FromHexError),
     #[error("invalid byte length: expected {expected}, got {actual}")]
@@ -18,10 +21,12 @@ pub enum IdError {
 }
 
 fn parse_prefixed_32(s: &str, prefix: &'static str) -> Result<[u8; 32], IdError> {
-    let hex_part = s.strip_prefix(prefix).ok_or_else(|| IdError::InvalidPrefix {
-        expected: prefix,
-        actual: s.chars().take(16).collect(),
-    })?;
+    let hex_part = s
+        .strip_prefix(prefix)
+        .ok_or_else(|| IdError::InvalidPrefix {
+            expected: prefix,
+            actual: s.chars().take(16).collect(),
+        })?;
     let bytes = hex::decode(hex_part)?;
     if bytes.len() != 32 {
         return Err(IdError::InvalidLength {
@@ -64,12 +69,12 @@ impl NodeId {
     /// Extract a canonical `NodeId` from a certificate DNS SAN
     /// `<32-hex>.<32-hex>.node.tarski.internal`.
     pub fn from_san_dns_name(dns: &str) -> Result<Self, IdError> {
-        let rest = dns
-            .strip_suffix(".node.tarski.internal")
-            .ok_or_else(|| IdError::InvalidPrefix {
-                expected: "*.*.node.tarski.internal",
-                actual: dns.to_string(),
-            })?;
+        let rest =
+            dns.strip_suffix(".node.tarski.internal")
+                .ok_or_else(|| IdError::InvalidPrefix {
+                    expected: "*.*.node.tarski.internal",
+                    actual: dns.to_string(),
+                })?;
         let (hi, lo) = rest.split_once('.').ok_or_else(|| IdError::InvalidPrefix {
             expected: "<32-hex>.<32-hex>.node.tarski.internal",
             actual: dns.to_string(),

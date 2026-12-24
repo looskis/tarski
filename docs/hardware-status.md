@@ -1,6 +1,6 @@
 # M6 hardware results
 
-The following results were observed on Apple M6 Mac minis (`Mac18,5` / `T8152` / `G18G`, 16 GiB unified memory per node) in November–December 2026. They describe specific lab runs. Reproducing the hardware boot requires a matched kernel, device tree, bootloader, firmware and an appropriately enrolled machine. The public `tools/omarchy.py` command prepares desktop source code only.
+The following results were observed on Apple M6 Mac minis (`Mac18,5` / `T8152` / `G18G`, 16 GiB unified memory per node) in November–December 2026. They describe specific lab runs. Reproducing the hardware boot requires a matched kernel, device tree, bootloader, firmware and an appropriately enrolled machine. The public `tarski upstream omarchy` subcommand prepares optional desktop source code only.
 
 | Subsystem | What was tested | Qualification still needed |
 | --- | --- | --- |

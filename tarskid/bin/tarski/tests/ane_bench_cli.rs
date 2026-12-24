@@ -109,13 +109,7 @@ fn ane_bench_cli_matches_simulated_resident_behavior() {
     let compile = Command::new(cc_parts[0])
         .args(&cc_parts[1..])
         .args([
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pthread",
-            "-I",
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-I",
         ])
         .arg(d)
         .arg(&src)

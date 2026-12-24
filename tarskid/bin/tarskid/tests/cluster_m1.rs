@@ -1,8 +1,8 @@
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use tarski_auth::{ClusterCa, NodeIdentity};
 use tarski_auth::ca::DEFAULT_NODE_CERT_TTL_HOURS;
+use tarski_auth::{ClusterCa, NodeIdentity};
 use tarski_proto::{
     ChatMessage, ExecRequest, InferBackendKind, InferPoolSpec, InferRequest, InferTier, JobChannel,
     LocalRequest, LocalResponse, ModelArchProfile, NodeRole, PeerRpcRequest, PriorityClass,
@@ -200,7 +200,10 @@ async fn two_node_mtls_enrollment_replication_and_restart_survival() {
     assert_eq!(d2_re.node_id(), node2_id);
 
     let leader_after = d1_re.meta().wait_for_leader(Duration::from_secs(5)).await;
-    assert!(leader_after.is_some(), "quorum must elect leader after full restart");
+    assert!(
+        leader_after.is_some(),
+        "quorum must elect leader after full restart"
+    );
     assert_eq!(
         d2_re.meta().wait_for_leader(Duration::from_secs(5)).await,
         leader_after
@@ -254,9 +257,15 @@ async fn learner_node_syncs_and_forwards_without_affecting_leader_quorum() {
         other => panic!("expected JoinToken, got {other:?}"),
     };
 
-    join_cluster(dir2.path(), "macbook-learner", &addr2, &tok, NodeRole::Workstation)
-        .await
-        .unwrap();
+    join_cluster(
+        dir2.path(),
+        "macbook-learner",
+        &addr2,
+        &tok,
+        NodeRole::Workstation,
+    )
+    .await
+    .unwrap();
     let d2 = DaemonHandle::start(dir2.path(), None).await.unwrap();
     assert_eq!(
         d2.meta().wait_for_leader(Duration::from_secs(5)).await,
@@ -324,7 +333,11 @@ async fn rogue_ca_client_is_rejected_on_ctrl_alpn() {
     let rogue_ca = ClusterCa::generate("rogue").unwrap();
     let rogue_id = NodeIdentity::generate().unwrap();
     let rogue_cert = rogue_ca
-        .issue_for_identity(&rogue_id, &["127.0.0.1".into()], DEFAULT_NODE_CERT_TTL_HOURS)
+        .issue_for_identity(
+            &rogue_id,
+            &["127.0.0.1".into()],
+            DEFAULT_NODE_CERT_TTL_HOURS,
+        )
         .unwrap();
     let rogue_mesh = tarski_net::MeshTransport::bind(
         "127.0.0.1:0".parse().unwrap(),
@@ -398,7 +411,10 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
         }
     })
     .await;
-    assert!(telemetry_synced, "both nodes should exchange live telemetry");
+    assert!(
+        telemetry_synced,
+        "both nodes should exchange live telemetry"
+    );
 
     match d1.local_call(LocalRequest::FabricPlan).await {
         LocalResponse::FabricPlan(plan) => {
@@ -453,7 +469,9 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
     };
     assert_eq!(pulled.chunks_fetched, 3);
     assert_eq!(pulled.transferred_bytes, gguf_bytes.len() as u64);
-    let mat_path = pulled.materialized_path.expect("model slug auto-materialized");
+    let mat_path = pulled
+        .materialized_path
+        .expect("model slug auto-materialized");
     assert_eq!(std::fs::read(&mat_path).unwrap(), gguf_bytes);
 
     // Second pull must reuse all 3 chunks (0 bytes transferred).
@@ -496,7 +514,10 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
         LocalResponse::Workspace(w) => w,
         other => panic!("expected Workspace, got {other:?}"),
     };
-    let live1 = match d1.local_call(LocalRequest::WsPath { ws_id: ws_main.id }).await {
+    let live1 = match d1
+        .local_call(LocalRequest::WsPath { ws_id: ws_main.id })
+        .await
+    {
         LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
         other => panic!("expected WorkspacePath, got {other:?}"),
     };
@@ -505,7 +526,9 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
     let mut big_asset = Vec::with_capacity(3 * 1024 * 1024);
     let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
     for _ in 0..(3 * 1024 * 1024 / 8) {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         big_asset.extend_from_slice(&rng.to_le_bytes());
     }
     std::fs::write(live1.join("dataset.bin"), &big_asset).unwrap();
@@ -537,7 +560,11 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
     assert!(sync1.bytes_sent >= 3 * 1024 * 1024);
 
     // Edit ONLY main.rs (~40 bytes) -> incremental FastCDC delta sync must skip the 3 MiB dataset!
-    std::fs::write(live1.join("main.rs"), b"fn main() { println!(\"v2-delta\"); }\n").unwrap();
+    std::fs::write(
+        live1.join("main.rs"),
+        b"fn main() { println!(\"v2-delta\"); }\n",
+    )
+    .unwrap();
     let sync2 = match d1
         .local_call(LocalRequest::WsSync {
             ws_id: ws_main.id,
@@ -554,7 +581,10 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
     );
 
     // Verify Node 2's hydrated live workspace matches byte-for-byte!
-    let live2 = match d2.local_call(LocalRequest::WsPath { ws_id: ws_main.id }).await {
+    let live2 = match d2
+        .local_call(LocalRequest::WsPath { ws_id: ws_main.id })
+        .await
+    {
         LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
         other => panic!("expected WorkspacePath on node 2, got {other:?}"),
     };
@@ -576,7 +606,10 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
         LocalResponse::Workspace(w) => w,
         other => panic!("expected forked Workspace, got {other:?}"),
     };
-    let live_fork = match d1.local_call(LocalRequest::WsPath { ws_id: ws_fork.id }).await {
+    let live_fork = match d1
+        .local_call(LocalRequest::WsPath { ws_id: ws_fork.id })
+        .await
+    {
         LocalResponse::WorkspacePath(p) => std::path::PathBuf::from(p),
         other => panic!("expected fork WorkspacePath, got {other:?}"),
     };
@@ -618,7 +651,10 @@ async fn two_node_telemetry_cas_bulk_pull_and_cow_workspace_fastcdc_sync() {
     })
     .await;
     assert!(!live1.join("agent_helper.rs").exists());
-    assert_eq!(std::fs::read(live1.join("shared.toml")).unwrap(), b"ver = 1\n");
+    assert_eq!(
+        std::fs::read(live1.join("shared.toml")).unwrap(),
+        b"ver = 1\n"
+    );
 
     d2.shutdown().await.unwrap();
     d1.shutdown().await.unwrap();

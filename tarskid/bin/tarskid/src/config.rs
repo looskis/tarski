@@ -37,8 +37,8 @@ impl NodeConfig {
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(data_dir)?;
-        let raw = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let raw =
+            serde_json::to_string_pretty(self).map_err(|e| std::io::Error::other(e.to_string()))?;
         fs::write(Self::path(data_dir), raw)
     }
 

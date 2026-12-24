@@ -151,11 +151,12 @@ pub async fn run_ci_pipeline(socket: &Path, opts: CiRunOptions) -> Result<(), St
 
     for (idx, wave) in waves.iter().enumerate() {
         let wave_num = idx + 1;
-        let nodes: Vec<NodeScheduleSnapshot> = match call_daemon(socket, LocalRequest::SchedStatus).await? {
-            LocalResponse::SchedSnapshot(s) => s,
-            LocalResponse::Error(e) => return Err(e),
-            other => return Err(format!("unexpected sched response: {other:?}")),
-        };
+        let nodes: Vec<NodeScheduleSnapshot> =
+            match call_daemon(socket, LocalRequest::SchedStatus).await? {
+                LocalResponse::SchedSnapshot(s) => s,
+                LocalResponse::Error(e) => return Err(e),
+                other => return Err(format!("unexpected sched response: {other:?}")),
+            };
         let placements = plan_wave_placement(wave, &nodes).map_err(|e| e.to_string())?;
 
         let mut join_set: JoinSet<Result<(usize, CiJobOutcome), String>> = JoinSet::new();
@@ -386,7 +387,9 @@ async fn execute_ci_job(
     .await?
     {
         LocalResponse::ExecCompleted(r) => *r,
-        LocalResponse::Error(e) => return Err(format!("exec '{}' on {}: {e}", job.id, target.node_name)),
+        LocalResponse::Error(e) => {
+            return Err(format!("exec '{}' on {}: {e}", job.id, target.node_name));
+        }
         other => return Err(format!("unexpected exec response: {other:?}")),
     };
     let wall_ms = te.elapsed().as_millis() as u64;

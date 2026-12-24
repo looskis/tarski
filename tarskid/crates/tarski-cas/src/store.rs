@@ -75,7 +75,10 @@ impl CasStore {
 
     pub fn blob_path(&self, manifest_digest: Digest) -> PathBuf {
         let h = hex::encode(manifest_digest.as_bytes());
-        self.root.join("blobs").join(&h[..2]).join(format!("{h}.blob"))
+        self.root
+            .join("blobs")
+            .join(&h[..2])
+            .join(format!("{h}.blob"))
     }
 
     pub fn manifest_path(&self, manifest_digest: Digest) -> PathBuf {
@@ -96,7 +99,11 @@ impl CasStore {
 
     pub fn chunk_path(&self, digest: Digest) -> PathBuf {
         let h = hex::encode(digest.as_bytes());
-        self.root.join("chunks").join(&h[..2]).join(&h[2..4]).join(h)
+        self.root
+            .join("chunks")
+            .join(&h[..2])
+            .join(&h[2..4])
+            .join(h)
     }
 
     pub fn staging_blob_path(&self, manifest_digest: Digest) -> PathBuf {
@@ -343,13 +350,10 @@ impl CasStore {
         data: &[u8],
     ) -> Result<(), CasError> {
         let idx = chunk_idx as usize;
-        let expected = *manifest
-            .chunks
-            .get(idx)
-            .ok_or(CasError::ChunkOutOfRange {
-                idx: chunk_idx,
-                count: manifest.chunks.len(),
-            })?;
+        let expected = *manifest.chunks.get(idx).ok_or(CasError::ChunkOutOfRange {
+            idx: chunk_idx,
+            count: manifest.chunks.len(),
+        })?;
         let actual = Digest::hash(data);
         if actual != expected {
             return Err(CasError::DigestMismatch { expected, actual });
@@ -457,11 +461,7 @@ impl CasStore {
     }
 
     /// Evict oldest unpinned blobs until total cached blob bytes <= `max_bytes`.
-    pub fn evict_lru(
-        &self,
-        max_bytes: u64,
-        pinned: &HashSet<Digest>,
-    ) -> Result<u64, CasError> {
+    pub fn evict_lru(&self, max_bytes: u64, pinned: &HashSet<Digest>) -> Result<u64, CasError> {
         let blobs = self.list_local_blobs()?;
         let mut total: u64 = blobs.iter().map(|b| b.total_bytes).sum();
         if total <= max_bytes {
@@ -541,7 +541,8 @@ mod tests {
         cas2.finalize_staging_blob(&manifest).unwrap();
 
         let out = dir2.path().join("materialized.gguf");
-        cas2.materialize_blob(manifest.manifest_digest, &out).unwrap();
+        cas2.materialize_blob(manifest.manifest_digest, &out)
+            .unwrap();
         assert_eq!(fs::read(&out).unwrap(), payload);
     }
 

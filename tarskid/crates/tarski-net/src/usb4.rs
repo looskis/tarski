@@ -67,14 +67,20 @@ pub fn plan_usb4_fabric(nodes: &[RaftNodeInfo]) -> FabricPlan {
         if idx + 1 < n {
             let next_right = &links[idx].right_ip;
             for link in links.iter().skip(idx + 1) {
-                routes.push(format!("ip route replace {} via {}", link.subnet, next_right));
+                routes.push(format!(
+                    "ip route replace {} via {}",
+                    link.subnet, next_right
+                ));
             }
         }
         // Backward hops to the left.
         if idx >= 2 {
             let next_left = &links[idx - 1].left_ip;
             for link in links.iter().take(idx - 1) {
-                routes.push(format!("ip route replace {} via {}", link.subnet, next_left));
+                routes.push(format!(
+                    "ip route replace {} via {}",
+                    link.subnet, next_left
+                ));
             }
         }
         if !routes.is_empty() {
@@ -122,7 +128,9 @@ pub fn build_linux_tune_commands(
         }
     }
     cmds.push("for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > $p/scaling_governor; done".into());
-    cmds.push("sysctl -w net.core.busy_poll=50 net.core.busy_read=50 net.ipv4.tcp_low_latency=1".into());
+    cmds.push(
+        "sysctl -w net.core.busy_poll=50 net.core.busy_read=50 net.ipv4.tcp_low_latency=1".into(),
+    );
     cmds.push("sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216".into());
     if enable_forward {
         cmds.push("sysctl -w net.ipv4.ip_forward=1".into());
@@ -244,7 +252,10 @@ pub struct OfflinePlanArgs {
 }
 
 /// Allocate `/30` point-to-point USB4 subnets for an N-node daisy chain (`N >= 2`).
-pub fn build_daisy_chain_links(n_nodes: usize, base_third_octet: usize) -> Result<Vec<OfflineHopLink>, String> {
+pub fn build_daisy_chain_links(
+    n_nodes: usize,
+    base_third_octet: usize,
+) -> Result<Vec<OfflineHopLink>, String> {
     if n_nodes < 2 {
         return Err("daisy chain requires at least 2 nodes".into());
     }
@@ -273,7 +284,10 @@ pub fn node_primary_ip(node_idx: usize, links: &[OfflineHopLink]) -> String {
 }
 
 /// Build bidirectional static IPv4 routes so every node in a daisy chain reaches all peers.
-pub fn build_static_routes(n_nodes: usize, links: &[OfflineHopLink]) -> BTreeMap<usize, Vec<String>> {
+pub fn build_static_routes(
+    n_nodes: usize,
+    links: &[OfflineHopLink],
+) -> BTreeMap<usize, Vec<String>> {
     let mut routes: BTreeMap<usize, Vec<String>> = (1..=n_nodes).map(|i| (i, Vec::new())).collect();
     for node in 1..=n_nodes {
         let entry = routes.get_mut(&node).unwrap();
@@ -463,7 +477,10 @@ mod tests {
             true,
             sample,
         );
-        assert!(cmds.iter().any(|c| c.contains("/proc/irq/105/smp_affinity_list")));
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("/proc/irq/105/smp_affinity_list"))
+        );
         assert!(cmds.iter().any(|c| c.contains("mtu 9000")));
         assert!(cmds.iter().any(|c| c.contains("rdma_rxe")));
         assert!(cmds.iter().any(|c| c.contains("gpu_mem_limit_pct")));

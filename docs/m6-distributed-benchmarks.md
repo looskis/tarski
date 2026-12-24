@@ -7,7 +7,7 @@ Companion guides and tooling:
 - Dual-ANE (`ane0` + `ane1`) bring-up & 12.1× hot-path optimization: [`docs/m6-dual-ane.md`](m6-dual-ane.md)
 - Hardware qualification matrix: [`docs/hardware-status.md`](hardware-status.md)
 - Standalone `llama.cpp` (`fc23578`) patch: [`patches/llama-cpp-tarski-distributed.patch`](../patches/llama-cpp-tarski-distributed.patch)
-- Cluster planner & Linux USB4 tuner: [`tools/tarski-cluster.py`](../tools/tarski-cluster.py)
+- Cluster planner & Linux USB4 tuner: native Rust CLI `tarski fabric` ([`tarskid/crates/tarski-net/src/usb4.rs`](../tarskid/crates/tarski-net/src/usb4.rs))
 
 ---
 

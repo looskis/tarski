@@ -91,7 +91,8 @@ fn try_apfs_clonefile(src: &Path, dst: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
 
     unsafe extern "C" {
-        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
     }
 
     let c_src = CString::new(src.as_os_str().as_bytes())
@@ -150,7 +151,10 @@ mod tests {
         fs::write(&src, b"tarski zero-copy cow test payload").unwrap();
 
         let method = cow_clone_file(&src, &dst).unwrap();
-        assert_eq!(fs::read(&dst).unwrap(), b"tarski zero-copy cow test payload");
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            b"tarski zero-copy cow test payload"
+        );
         #[cfg(target_os = "macos")]
         assert_eq!(method, CloneMethod::ApfsClonefile);
         #[cfg(not(target_os = "macos"))]
@@ -158,7 +162,10 @@ mod tests {
 
         // Mutating the clone MUST NOT mutate the original (Copy-on-Write isolation).
         fs::write(&dst, b"mutated clone").unwrap();
-        assert_eq!(fs::read(&src).unwrap(), b"tarski zero-copy cow test payload");
+        assert_eq!(
+            fs::read(&src).unwrap(),
+            b"tarski zero-copy cow test payload"
+        );
 
         let d_src = dir.path().join("ws_src");
         fs::create_dir_all(d_src.join("sub")).unwrap();

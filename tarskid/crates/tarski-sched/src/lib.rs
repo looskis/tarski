@@ -83,9 +83,19 @@ impl Drop for ResourceLease<'_> {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum AdmissionError {
-    StormBackpressure { state: StormState, reason: String },
-    DramBandwidthSaturated { used: u32, requested: u32, budget: u32 },
-    InsufficientMemory { avail_mib: u64, required_mib: u64 },
+    StormBackpressure {
+        state: StormState,
+        reason: String,
+    },
+    DramBandwidthSaturated {
+        used: u32,
+        requested: u32,
+        budget: u32,
+    },
+    InsufficientMemory {
+        avail_mib: u64,
+        required_mib: u64,
+    },
 }
 
 impl std::fmt::Display for AdmissionError {
@@ -307,7 +317,9 @@ impl StormScheduler {
                 storm_state: storm,
                 dram_bw_used: if is_local { local.dram_bw_used } else { 0 },
                 dram_bw_budget: DRAM_BW_BUDGET,
-                mem_avail_mib: tel.map(|t| t.mem_avail_mib).unwrap_or(n.profile.usable_ram_mib),
+                mem_avail_mib: tel
+                    .map(|t| t.mem_avail_mib)
+                    .unwrap_or(n.profile.usable_ram_mib),
                 vram_budget_mib: tel.map(|t| t.vram_budget_mib).unwrap_or(n.profile.vram_mib),
                 active_exec_jobs: if is_local { local.active_exec_jobs } else { 0 },
                 active_infer_pools: if is_local {
@@ -462,7 +474,10 @@ fn apply_linux_governor(performance: bool) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        debug!(performance, "cpufreq governor toggle is a no-op on non-Linux");
+        debug!(
+            performance,
+            "cpufreq governor toggle is a no-op on non-Linux"
+        );
     }
 }
 
@@ -471,7 +486,12 @@ mod tests {
     use super::*;
     use tarski_proto::{NodeProfile, RaftRole};
 
-    fn dummy_telemetry(node_id: NodeId, storm: StormState, avail_mib: u64, temp: Option<f32>) -> NodeTelemetry {
+    fn dummy_telemetry(
+        node_id: NodeId,
+        storm: StormState,
+        avail_mib: u64,
+        temp: Option<f32>,
+    ) -> NodeTelemetry {
         NodeTelemetry {
             node_id,
             ts_ms: 1,
@@ -506,7 +526,10 @@ mod tests {
             .try_admit_exec(PriorityClass::P2SwarmBatch, 512, Some(&green))
             .err()
             .unwrap();
-        assert!(matches!(batch_err, AdmissionError::DramBandwidthSaturated { .. }));
+        assert!(matches!(
+            batch_err,
+            AdmissionError::DramBandwidthSaturated { .. }
+        ));
 
         // P0Interactive is still protected and admitted!
         let _p0 = sched
@@ -551,8 +574,14 @@ mod tests {
             },
         ];
         let mut tel = HashMap::new();
-        tel.insert(n1, dummy_telemetry(n1, StormState::Yellow, 2500, Some(80.0)));
-        tel.insert(n2, dummy_telemetry(n2, StormState::Green, 11000, Some(54.0)));
+        tel.insert(
+            n1,
+            dummy_telemetry(n1, StormState::Yellow, 2500, Some(80.0)),
+        );
+        tel.insert(
+            n2,
+            dummy_telemetry(n2, StormState::Green, 11000, Some(54.0)),
+        );
 
         let picked = sched.pick_exec_node(
             &nodes,
