@@ -14,9 +14,7 @@ use tarski_proto::{
     TenantRecord, WorkspaceId, WorkspaceRecord, WorkspaceSnapRecord, decode_cbor, encode_cbor,
 };
 
-use crate::types::{
-    LogId, Snapshot, SnapshotData, SnapshotMeta, StoredMembership, TypeConfig,
-};
+use crate::types::{LogId, Snapshot, SnapshotData, SnapshotMeta, StoredMembership, TypeConfig};
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -143,7 +141,10 @@ impl MetaReader {
         query_snapshot(&guard, snap_id)
     }
 
-    pub fn list_snapshots(&self, ws_id: WorkspaceId) -> Result<Vec<WorkspaceSnapRecord>, io::Error> {
+    pub fn list_snapshots(
+        &self,
+        ws_id: WorkspaceId,
+    ) -> Result<Vec<WorkspaceSnapRecord>, io::Error> {
         let guard = self.conn.lock().map_err(io_err)?;
         query_snapshots_for_ws(&guard, ws_id)
     }
@@ -269,7 +270,9 @@ fn read_sm_meta<T: serde::de::DeserializeOwned>(
     key: &str,
 ) -> Result<Option<T>, io::Error> {
     let raw: Option<Vec<u8>> = conn
-        .query_row("SELECT v FROM sm_meta WHERE k = ?1", params![key], |r| r.get(0))
+        .query_row("SELECT v FROM sm_meta WHERE k = ?1", params![key], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(io_err)?;
     match raw {
@@ -346,9 +349,7 @@ fn parse_node_row(
     })
 }
 
-fn parse_tenant_row(
-    r: (String, String, i64, i64, i64, i64),
-) -> Result<TenantRecord, io::Error> {
+fn parse_tenant_row(r: (String, String, i64, i64, i64, i64)) -> Result<TenantRecord, io::Error> {
     Ok(TenantRecord {
         id: r.0.parse().map_err(io_err)?,
         name: r.1,
@@ -368,7 +369,14 @@ fn query_all_nodes(conn: &Connection) -> Result<Vec<RaftNodeInfo>, io::Error> {
         .map_err(io_err)?;
     let rows = stmt
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })
         .map_err(io_err)?;
     let mut out = Vec::new();
@@ -387,7 +395,14 @@ fn query_all_tenants(conn: &Connection) -> Result<Vec<TenantRecord>, io::Error> 
         .map_err(io_err)?;
     let rows = stmt
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })
         .map_err(io_err)?;
     let mut out = Vec::new();
@@ -418,7 +433,9 @@ fn query_all_tokens(conn: &Connection) -> Result<Vec<EnrollmentTokenRecord>, io:
             token_hash: hash_s.parse::<Digest>().map_err(io_err)?,
             role: str_to_role(&role_s)?,
             expires_at_ms: exp as u64,
-            used_by: used.map(|s| s.parse::<NodeId>().map_err(io_err)).transpose()?,
+            used_by: used
+                .map(|s| s.parse::<NodeId>().map_err(io_err))
+                .transpose()?,
         });
     }
     Ok(out)
@@ -430,7 +447,11 @@ fn query_job_events(conn: &Connection, job_id: JobId) -> Result<Vec<JobEvent>, i
         .map_err(io_err)?;
     let rows = stmt
         .query_map(params![job_id.to_string()], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })
         .map_err(io_err)?;
     let mut out = Vec::new();
@@ -452,7 +473,16 @@ fn query_job(conn: &Connection, job_id: JobId) -> Result<Option<JobRecord>, io::
             "SELECT job_id, tenant_id, title, status, created_at_ms, updated_at_ms
              FROM jobs WHERE job_id = ?1",
             params![job_id.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(io_err)?;
@@ -584,7 +614,10 @@ fn parse_ws_row(r: WsRow) -> Result<WorkspaceRecord, io::Error> {
     })
 }
 
-fn query_workspace(conn: &Connection, id: WorkspaceId) -> Result<Option<WorkspaceRecord>, io::Error> {
+fn query_workspace(
+    conn: &Connection,
+    id: WorkspaceId,
+) -> Result<Option<WorkspaceRecord>, io::Error> {
     let row: Option<WsRow> = conn
         .query_row(
             "SELECT ws_id, tenant_id, name, parent_ws_id, head_snap_id, origin_node, created_at_ms, updated_at_ms
@@ -958,8 +991,8 @@ fn apply_command(conn: &Connection, cmd: &MetaCommand) -> Result<MetaResponse, i
                 params![status_to_str(new_status), *ts_ms as i64, job_id.to_string()],
             )
             .map_err(io_err)?;
-            let updated = query_job(conn, *job_id)?
-                .ok_or_else(|| io_err("job missing after append"))?;
+            let updated =
+                query_job(conn, *job_id)?.ok_or_else(|| io_err("job missing after append"))?;
             Ok(MetaResponse::Job(updated))
         }
         MetaCommand::RegisterModel(m) => {

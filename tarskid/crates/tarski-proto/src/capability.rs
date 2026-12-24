@@ -12,8 +12,13 @@ pub const CAPABILITY_DOMAIN_SEP: &[u8] = b"tarski-capability-v1\0";
 pub enum CapabilityError {
     #[error("capability token expired at {exp_unix_s} (now={now_unix_s})")]
     Expired { exp_unix_s: u64, now_unix_s: u64 },
-    #[error("capability token revoked: token rev_epoch={token_epoch} < cluster rev_epoch={cluster_epoch}")]
-    Revoked { token_epoch: u64, cluster_epoch: u64 },
+    #[error(
+        "capability token revoked: token rev_epoch={token_epoch} < cluster rev_epoch={cluster_epoch}"
+    )]
+    Revoked {
+        token_epoch: u64,
+        cluster_epoch: u64,
+    },
     #[error("invalid signature")]
     InvalidSignature,
     #[error("attenuation violation: {0}")]
@@ -227,7 +232,10 @@ mod tests {
         assert!(parent.check_attenuation(&narrowed).is_ok());
 
         let mut widened_egress = parent.clone();
-        widened_egress.exec.egress_allow.push("evil.invalid:443".into());
+        widened_egress
+            .exec
+            .egress_allow
+            .push("evil.invalid:443".into());
         assert!(parent.check_attenuation(&widened_egress).is_err());
 
         let mut dropped_gate = parent.clone();

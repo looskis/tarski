@@ -97,7 +97,10 @@ impl CloudHypervisorBackend {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !ch_ok {
-            return Err(format!("'{}' binary not found or not executable", self.binary));
+            return Err(format!(
+                "'{}' binary not found or not executable",
+                self.binary
+            ));
         }
         let fs_ok = std::process::Command::new(&self.virtiofsd_binary)
             .arg("--version")
@@ -145,7 +148,10 @@ impl CloudHypervisorBackend {
             let _ = std::fs::remove_file(p);
         }
 
-        std::fs::write(&run_script, build_guest_runner_script(&req.command, &req.env))?;
+        std::fs::write(
+            &run_script,
+            build_guest_runner_script(&req.command, &req.env),
+        )?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -257,10 +263,7 @@ impl MicroVmBackend for CloudHypervisorBackend {
     }
 
     fn build_launch_args(&self, spec: &MicroVmSpec) -> Vec<String> {
-        let mut args = vec![
-            "--kernel".into(),
-            spec.kernel_path.display().to_string(),
-        ];
+        let mut args = vec!["--kernel".into(), spec.kernel_path.display().to_string()];
         if let Some(ref initramfs) = spec.initramfs_path {
             args.push("--initramfs".into());
             args.push(initramfs.display().to_string());

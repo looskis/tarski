@@ -91,7 +91,10 @@ pub fn current_rss_kib() -> Option<u64> {
         if !out.status.success() {
             return None;
         }
-        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

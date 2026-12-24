@@ -446,7 +446,10 @@ mod tests {
             .into_iter()
             .map(|w| w.into_iter().map(|j| j.id).collect())
             .collect();
-        assert_eq!(names, vec![vec!["lint", "build"], vec!["test"], vec!["gate"]]);
+        assert_eq!(
+            names,
+            vec![vec!["lint", "build"], vec!["test"], vec!["gate"]]
+        );
 
         let cyclic = vec![job("a", &["b"]), job("b", &["a"])];
         assert!(resolve_dag_waves(&cyclic).is_err());
@@ -465,8 +468,14 @@ mod tests {
             job("j4", &[]),
         ];
         let placed = plan_wave_placement(&wave, &nodes).unwrap();
-        let n1 = placed.values().filter(|n| n.node_name == "m6-mini-1").count();
-        let n2 = placed.values().filter(|n| n.node_name == "m6-mini-2").count();
+        let n1 = placed
+            .values()
+            .filter(|n| n.node_name == "m6-mini-1")
+            .count();
+        let n2 = placed
+            .values()
+            .filter(|n| n.node_name == "m6-mini-2")
+            .count();
         assert_eq!(n1, 2);
         assert_eq!(n2, 2);
     }

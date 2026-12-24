@@ -67,7 +67,9 @@ pub fn parse_join_token(raw: &str) -> Result<JoinToken, AuthError> {
 pub fn hash_join_token(raw: &str) -> Result<Digest, AuthError> {
     let body = raw.rsplit_once('@').map(|(b, _)| b).unwrap_or(raw);
     if !body.starts_with(JOIN_PREFIX) {
-        return Err(AuthError::InvalidJoinToken("missing 'tarski_join_' prefix".into()));
+        return Err(AuthError::InvalidJoinToken(
+            "missing 'tarski_join_' prefix".into(),
+        ));
     }
     Ok(Digest::hash(body.as_bytes()))
 }

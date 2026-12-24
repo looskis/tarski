@@ -60,7 +60,10 @@ impl ClusterCa {
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, format!("Tarski Cluster CA ({cluster_name})"));
+        dn.push(
+            DnType::CommonName,
+            format!("Tarski Cluster CA ({cluster_name})"),
+        );
         dn.push(DnType::OrganizationName, "Tarski OS");
         params.distinguished_name = dn;
         let (not_before, not_after) =
@@ -166,10 +169,8 @@ impl ClusterCa {
         dn.push(DnType::CommonName, expected_node_id.to_string());
         dn.push(DnType::OrganizationName, "Tarski OS");
         params.distinguished_name = dn;
-        let (not_before, not_after) = cert_validity_window(
-            OffsetDateTime::now_utc(),
-            Duration::hours(ttl_hours.max(1)),
-        );
+        let (not_before, not_after) =
+            cert_validity_window(OffsetDateTime::now_utc(), Duration::hours(ttl_hours.max(1)));
         params.not_before = not_before;
         params.not_after = not_after;
 
@@ -186,7 +187,10 @@ impl ClusterCa {
 }
 
 /// Create a PKCS#10 CSR signed by `identity`'s Ed25519 private key.
-pub fn create_node_csr(identity: &NodeIdentity, extra_sans: &[String]) -> Result<String, AuthError> {
+pub fn create_node_csr(
+    identity: &NodeIdentity,
+    extra_sans: &[String],
+) -> Result<String, AuthError> {
     let mut sans = vec![identity.node_id().san_dns_name()];
     for s in extra_sans {
         if !s.is_empty() && !sans.contains(s) {
@@ -214,7 +218,9 @@ pub fn save_node_cert_bundle(
     Ok(())
 }
 
-pub fn load_node_cert_bundle(identity_dir: &Path) -> Result<(String, String, ClusterId), AuthError> {
+pub fn load_node_cert_bundle(
+    identity_dir: &Path,
+) -> Result<(String, String, ClusterId), AuthError> {
     let ca_cert_pem = fs::read_to_string(identity_dir.join("ca.crt"))?;
     let node_cert_pem = fs::read_to_string(identity_dir.join("node.crt"))?;
     let ca_der = pem_to_single_der(&ca_cert_pem)?;
@@ -237,9 +243,13 @@ mod tests {
     #[test]
     fn cert_validity_window_survives_unsynced_1970_boot_and_ntp_jump() {
         let epoch_1970 = OffsetDateTime::UNIX_EPOCH + Duration::seconds(60);
-        let (nb, na) = cert_validity_window(epoch_1970, Duration::hours(DEFAULT_NODE_CERT_TTL_HOURS));
+        let (nb, na) =
+            cert_validity_window(epoch_1970, Duration::hours(DEFAULT_NODE_CERT_TTL_HOURS));
         assert_eq!(nb, OffsetDateTime::UNIX_EPOCH);
-        assert!(na.year() >= 2038, "pre-NTP cert must survive jump to 2026+, got {na}");
+        assert!(
+            na.year() >= 2038,
+            "pre-NTP cert must survive jump to 2026+, got {na}"
+        );
 
         // Normal synced clock preserves the exact TTL while keeping 1970 peer compatibility.
         let synced_2026 = OffsetDateTime::from_unix_timestamp(1_798_000_000).unwrap();

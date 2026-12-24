@@ -144,9 +144,10 @@ where
         } => {
             for idx in chunk_indices {
                 let st = store.clone();
-                let res = tokio::task::spawn_blocking(move || st.read_blob_chunk(manifest_digest, idx))
-                    .await
-                    .map_err(|e| CasError::Transfer(e.to_string()))?;
+                let res =
+                    tokio::task::spawn_blocking(move || st.read_blob_chunk(manifest_digest, idx))
+                        .await
+                        .map_err(|e| CasError::Transfer(e.to_string()))?;
                 match res {
                     Ok(bytes) => write_chunk_ok(stream, &bytes).await?,
                     Err(e) => {
@@ -366,7 +367,9 @@ mod tests {
 
         // 10 MiB test blob (3 chunks).
         let src = d1.path().join("weights.gguf");
-        let payload: Vec<u8> = (0..(10 * 1024 * 1024)).map(|i| ((i * 31) % 256) as u8).collect();
+        let payload: Vec<u8> = (0..(10 * 1024 * 1024))
+            .map(|i| ((i * 31) % 256) as u8)
+            .collect();
         fs::write(&src, &payload).unwrap();
         let (manifest, _) = store1.import_blob(&src, None).unwrap();
 
@@ -395,7 +398,10 @@ mod tests {
         assert_eq!(res.chunks_fetched, 3);
         assert_eq!(res.transferred_bytes, payload.len() as u64);
         assert!(store2.has_blob(manifest.manifest_digest));
-        assert_eq!(fs::read(store2.blob_path(manifest.manifest_digest)).unwrap(), payload);
+        assert_eq!(
+            fs::read(store2.blob_path(manifest.manifest_digest)).unwrap(),
+            payload
+        );
 
         // Second pull is 100% deduplicated (0 bytes transferred).
         let res2 = client

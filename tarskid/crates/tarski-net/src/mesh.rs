@@ -54,9 +54,8 @@ pub type PeerHandler = Arc<
         + Sync,
 >;
 
-pub type EnrollHandler = Arc<
-    dyn Fn(EnrollRequest) -> Pin<Box<dyn Future<Output = EnrollReply> + Send>> + Send + Sync,
->;
+pub type EnrollHandler =
+    Arc<dyn Fn(EnrollRequest) -> Pin<Box<dyn Future<Output = EnrollReply> + Send>> + Send + Sync>;
 
 /// Authenticated QUIC mTLS 1.3 control mesh (`tarski-ctrl/1`) + pinned enrollment (`tarski-enroll/1`).
 #[derive(Clone)]

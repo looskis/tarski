@@ -50,7 +50,14 @@ pub fn build_llama_server_plan(
     match spec.arch {
         ModelArchProfile::Inkling2 => {
             // Prevents 5x relative-bias prefill regression (-fa off) and L2/RAM spill (-ub 64).
-            args.extend(["-fa".into(), "off".into(), "-b".into(), "256".into(), "-ub".into(), "64".into()]);
+            args.extend([
+                "-fa".into(),
+                "off".into(),
+                "-b".into(),
+                "256".into(),
+                "-ub".into(),
+                "64".into(),
+            ]);
         }
         ModelArchProfile::Gemma4 | ModelArchProfile::Qwen | ModelArchProfile::Generic => {
             args.extend(["-fa".into(), "on".into()]);
@@ -116,8 +123,8 @@ pub fn build_llama_server_plan(
         }
     }
 
-    let binary = std::env::var("TARSKI_LLAMA_SERVER_BIN")
-        .unwrap_or_else(|_| "llama-server".to_string());
+    let binary =
+        std::env::var("TARSKI_LLAMA_SERVER_BIN").unwrap_or_else(|_| "llama-server".to_string());
     Ok(LlamaLaunchPlan {
         binary,
         args,

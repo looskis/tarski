@@ -56,10 +56,11 @@ pub fn build_quinn_server_config(
 
     let mut roots = RootCertStore::empty();
     roots.add(ca_der.clone())?;
-    let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| AuthError::X509Parse(e.to_string()))?;
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| AuthError::X509Parse(e.to_string()))?;
 
     let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -148,9 +149,10 @@ pub fn build_cas_tls_server_config(
 
     let mut roots = RootCertStore::empty();
     roots.add(ca_der.clone())?;
-    let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|e| AuthError::X509Parse(e.to_string()))?;
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| AuthError::X509Parse(e.to_string()))?;
 
     let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -215,9 +217,10 @@ impl ServerCertVerifier for PinnedClusterVerifier {
         roots
             .add(ca_cert.clone().into_owned())
             .map_err(|e| rustls::Error::General(e.to_string()))?;
-        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
-            .build()
-            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        let webpki =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
+                .build()
+                .map_err(|e| rustls::Error::General(e.to_string()))?;
         webpki.verify_server_cert(end_entity, &[], server_name, ocsp_response, now)
     }
 
@@ -296,13 +299,21 @@ mod tests {
             .issue_for_identity(&node1, &["10.42.0.1".into()], DEFAULT_NODE_CERT_TTL_HOURS)
             .unwrap();
         let cert_der = load_cert_der(&issued.node_cert_pem).unwrap();
-        assert_eq!(extract_peer_node_id(cert_der.as_ref()).unwrap(), node1.node_id());
+        assert_eq!(
+            extract_peer_node_id(cert_der.as_ref()).unwrap(),
+            node1.node_id()
+        );
 
         // CSR signed by node2 claiming node1's NodeId must be rejected!
         let node2_csr = create_node_csr(&node2, &[]).unwrap();
         assert!(
-            ca.issue_from_csr(node1.node_id(), &node2_csr, &[], DEFAULT_NODE_CERT_TTL_HOURS)
-                .is_err()
+            ca.issue_from_csr(
+                node1.node_id(),
+                &node2_csr,
+                &[],
+                DEFAULT_NODE_CERT_TTL_HOURS
+            )
+            .is_err()
         );
     }
 
@@ -374,7 +385,8 @@ mod tests {
             server_id.key_pem(),
         )
         .unwrap();
-        let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server_ep.local_addr().unwrap();
 
         let accept_task = tokio::spawn(async move {
@@ -430,7 +442,8 @@ mod tests {
             server_id.key_pem(),
         )
         .unwrap();
-        let server_ep2 = quinn::Endpoint::server(server_cfg2, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_ep2 =
+            quinn::Endpoint::server(server_cfg2, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr2 = server_ep2.local_addr().unwrap();
         let _t = tokio::spawn(async move {
             let _ = server_ep2.accept().await;

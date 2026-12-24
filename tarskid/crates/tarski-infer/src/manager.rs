@@ -89,41 +89,40 @@ impl InferenceManager {
             }
         }
 
-        let (endpoint_url, child_opt) = if spec.backend == InferBackendKind::ExternalHttp
-            || spec.endpoint_url.is_some()
-        {
-            let url = spec
-                .endpoint_url
-                .clone()
-                .ok_or_else(|| InferError::InvalidSpec("missing endpoint_url".into()))?;
-            (url, None)
-        } else {
-            let model_path = spec.model_path.clone().unwrap_or_else(|| {
-                let safe = spec.model_slug.replace(['/', '\\'], "_");
-                self.models_dir.join(safe).display().to_string()
-            });
-            let port = pick_free_tcp_port()?;
-            let plan = build_llama_server_plan(&spec, &model_path, port, 9)
-                .map_err(InferError::InvalidSpec)?;
+        let (endpoint_url, child_opt) =
+            if spec.backend == InferBackendKind::ExternalHttp || spec.endpoint_url.is_some() {
+                let url = spec
+                    .endpoint_url
+                    .clone()
+                    .ok_or_else(|| InferError::InvalidSpec("missing endpoint_url".into()))?;
+                (url, None)
+            } else {
+                let model_path = spec.model_path.clone().unwrap_or_else(|| {
+                    let safe = spec.model_slug.replace(['/', '\\'], "_");
+                    self.models_dir.join(safe).display().to_string()
+                });
+                let port = pick_free_tcp_port()?;
+                let plan = build_llama_server_plan(&spec, &model_path, port, 9)
+                    .map_err(InferError::InvalidSpec)?;
 
-            let mut cmd = Command::new(&plan.binary);
-            cmd.args(&plan.args);
-            for (k, v) in &plan.env {
-                cmd.env(k, v);
-            }
-            cmd.kill_on_drop(true);
-            let child = cmd
-                .spawn()
-                .map_err(|e| InferError::Spawn(format!("failed to launch '{}': {e}", plan.binary)))?;
-            info!(
-                pool = %spec.pool_id,
-                bin = %plan.binary,
-                endpoint = %plan.endpoint_url,
-                tier = ?spec.tier,
-                "launched managed inference pool"
-            );
-            (plan.endpoint_url, Some(child))
-        };
+                let mut cmd = Command::new(&plan.binary);
+                cmd.args(&plan.args);
+                for (k, v) in &plan.env {
+                    cmd.env(k, v);
+                }
+                cmd.kill_on_drop(true);
+                let child = cmd.spawn().map_err(|e| {
+                    InferError::Spawn(format!("failed to launch '{}': {e}", plan.binary))
+                })?;
+                info!(
+                    pool = %spec.pool_id,
+                    bin = %plan.binary,
+                    endpoint = %plan.endpoint_url,
+                    tier = ?spec.tier,
+                    "launched managed inference pool"
+                );
+                (plan.endpoint_url, Some(child))
+            };
 
         let slots = SlotTable::new(spec.slots.max(1));
         let pool = Arc::new(ManagedPool {
@@ -178,22 +177,23 @@ impl InferenceManager {
     /// Route an inference request by capability tier + optional model hint, enforcing strict
     /// per-tenant KV slot erasure before sending prompts across tenant boundaries.
     pub async fn infer(&self, req: &InferRequest) -> Result<InferReply, InferError> {
-        let pool = self.select_pool(req.tier, req.model_hint.as_deref()).await?;
+        let pool = self
+            .select_pool(req.tier, req.model_hint.as_deref())
+            .await?;
 
         // Acquire a tenant-isolated slot (waiting cleanly if all continuous-batching slots are busy).
         let alloc = loop {
             if let Some(a) = pool.slots.lock().await.try_acquire(req.tenant_id) {
                 break a;
             }
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                pool.slot_notify.notified(),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(200), pool.slot_notify.notified()).await;
         };
 
         let start = Instant::now();
-        let res = self.execute_on_pool(&pool, req, alloc.slot_id, alloc.requires_kv_erase).await;
+        let res = self
+            .execute_on_pool(&pool, req, alloc.slot_id, alloc.requires_kv_erase)
+            .await;
 
         pool.slots.lock().await.release(alloc.slot_id);
         pool.slot_notify.notify_one();
@@ -280,7 +280,8 @@ impl InferenceManager {
             payload["temperature"] = serde_json::json!((t as f64) / 10.0);
         }
 
-        let body_str = serde_json::to_string(&payload).map_err(|e| InferError::Backend(e.to_string()))?;
+        let body_str =
+            serde_json::to_string(&payload).map_err(|e| InferError::Backend(e.to_string()))?;
         let (status, resp_body) = post_json(&pool.endpoint_url, "/v1/chat/completions", &body_str)
             .await
             .map_err(InferError::Backend)?;

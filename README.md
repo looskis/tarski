@@ -89,8 +89,13 @@ bash build/omarchy-pinned/test/shell.d/first-run-test.sh
 Run parallel DAG CI pipelines across healthy cluster nodes using physics-aware placement, O(1) Btrfs/APFS CoW workspace forks, FastCDC delta sync over 40 Gbps USB4, and Landlock+cgroupv2 / KVM microVM sandboxes:
 
 ```sh
-tarski ci run --pipeline tools/ci-sample-pipeline.json --from-dir . --show-output
+tarski ci run --pipeline ci/portable-tier-a.json --from-dir . --show-output
+
+# On Linux KVM hosts (Cloud Hypervisor + virtiofsd + /dev/kvm):
+tarski ci run --pipeline ci/hybrid-tier-ab.json --from-dir . --show-output
 ```
+
+See **[`ci/README.md`](ci/README.md)** and **[`CONTRIBUTING.md`](CONTRIBUTING.md)** for the two-tier CI model (public GitHub runners + bare-metal M6 rack CI) and local `make check` workflow.
 
 ---
 
@@ -98,7 +103,7 @@ tarski ci run --pipeline tools/ci-sample-pipeline.json --from-dir . --show-outpu
 
 | Area | Current Verified Result |
 | --- | --- |
-| **`tarskid` & OS Layer (Stage 1 + Stage 2)** | All **31/31** workspace tests and `clippy -D warnings` pass on both macOS `arm64` and static `aarch64-unknown-linux-musl`. Verified end-to-end on real ARM64 Linux (`Btrfs` subvolumes + `FICLONE` + `linux:landlock+cgroupv2+netns`, **`11.1–12.1 MiB`** daemon RSS, `444–578 MB/s` 64 MiB mTLS CAS pull, `tarski-firstboot` pre-NTP `1970→2026` mTLS join, `0.146 s` `SIGTERM` drain) and Apple Silicon macOS (`APFS clonefile` + Seatbelt, `11.7–13.0 MiB` RSS, `675–744 MB/s` CAS pull, `44 B / 8 MiB` FastCDC delta sync). |
+| **`tarskid` & OS Layer (Stage 1 + Stage 2)** | **100% Rust repository** (zero Python), **41/41** workspace & integration tests and `clippy -D warnings` pass on both macOS `arm64` and static `aarch64-unknown-linux-musl`. Verified live on promoted system-wide M6 Linux minis (`MTU 9000` + `rxe_thunderbolt0` RoCEv2, `Btrfs` subvolumes, `linux:landlock+cgroupv2+netns`, **Tier B `/dev/kvm` Cloud Hypervisor microVMs in `73–133 ms`**, native Rust `tarski ci run` across both nodes in `350–566 ms`, `~13 MiB` daemon RSS) and Apple Silicon macOS (`APFS clonefile` + Seatbelt). |
 | **Native M6 Linux Boot** | Both Apple M6 Mac minis (`Mac18,5` / `T8152` / `G18G`, 16 GiB unified RAM) boot Linux (`7.3.0-tarski-phase2-r1+` / matched `7.3.0-1-77-ARCH`) autonomously from internal SSD across unattended cold reboots (`36 s` to GPU-composed Hyprland desktop), with Ethernet, SSH, `thunderbolt0`, dual ANE, `tarski-fan-watchdog`, `execmem-confine`, and Btrfs `[0,0,0,0,0]` verified. |
 | **CPU, Memory & Thermals** | All twelve tri-tier cores (`2P + 4M + 6E`) run with `apple,t8152-pmc` + `apple,t8152-clpc` (`DCS=7/SOC=4`) and active `tarski-fan-watchdog` (`92 °C` guard). Sustained Phase 2 `3.924 / 2.940 GHz` qualification passed 300 s soak (`Qwen2.5-3B` `52.10 tok/s`, `Qwen2.5-7B` **`28.03 → 28.02 tok/s`** across 29 rounds, `<80 °C`). |
 | **GPU Compute (G18G Vulkan / Borealis)** | Native Mesa `27.0` Borealis sustains **`124.61 GB/s`** peak Vulkan DRAM bandwidth (`vk_bw`, `bad=0`), unlocks `fp16 dot2` / `bf16` / `NV_coopmat2` + Flash Attention (`-fa 1`), scales runtime VRAM via `gpu_mem_limit_pct=80..85` (**`11.6–12.4 GiB`/node = `23.3+ GiB` Dual-GPU VRAM**), and reaches **`343.52 tok/s` pp512 / `28.34 tok/s` tg128** solo on `Qwen2.5-7B` (`96.6%` of macOS Metal4). |

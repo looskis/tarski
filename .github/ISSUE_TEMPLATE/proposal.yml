@@ -1,0 +1,19 @@
+name: Feature / RFC Proposal
+description: Propose a new capability, scheduler optimization, or architecture RFC
+title: "[proposal]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & Use Case
+      description: What problem does this solve in distributed compute, CI, inference, or OS ergonomics?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design
+      description: Affected crates/planes, resource/RAM impact, and compatibility notes.
+    validations:
+      required: true

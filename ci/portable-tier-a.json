@@ -56,7 +56,7 @@
       "cmd": [
         "/bin/sh",
         "-ec",
-        "test -f tools/ci-sample-pipeline.json && test -f os/systemd/tarskid.service && test ! -f tools/tarski-cluster.py && test ! -f tools/omarchy.py && printf 'ALL_RUST_GATES_GREEN on %s\\n' \"$(uname -n)\""
+        "test -f ci/portable-tier-a.json && test -f os/systemd/tarskid.service && test ! -f tools/tarski-cluster.py && test ! -f tools/omarchy.py && printf 'ALL_RUST_GATES_GREEN on %s\\n' \"$(uname -n)\""
       ],
       "mem_mib": 256,
       "timeout_secs": 30

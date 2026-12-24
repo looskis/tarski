@@ -1,0 +1,78 @@
+name: Release Bundles
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-arm64:
+    name: Build M6 Linux ARM64 Bundle
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - name: Install Rust + aarch64-unknown-linux-musl
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Build static binaries & package tarball
+        run: |
+          cargo build --manifest-path tarskid/Cargo.toml --release --target aarch64-unknown-linux-musl --bins
+          strip tarskid/target/aarch64-unknown-linux-musl/release/tarskid tarskid/target/aarch64-unknown-linux-musl/release/tarski || true
+          ./os/scripts/package-m6-linux.sh --bin-dir tarskid/target/aarch64-unknown-linux-musl/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: tarskid/dist/tarski-os-m6-linux-arm64.tar.gz
+
+  build-macos-arm64:
+    name: Build macOS ARM64 Bundle
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build & package macOS bundle
+        run: ./tarskid/scripts/package-mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: tarskid/dist/tarski-macos-arm64.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-arm64, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum tarski-os-m6-linux-arm64.tar.gz tarski-macos-arm64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-artifacts/tarski-os-m6-linux-arm64.tar.gz \
+            release-artifacts/tarski-macos-arm64.tar.gz \
+            release-artifacts/SHA256SUMS.txt \
+            --title "Tarski OS ${GITHUB_REF_NAME}" \
+            --generate-notes

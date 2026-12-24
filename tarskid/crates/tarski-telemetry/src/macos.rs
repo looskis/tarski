@@ -131,23 +131,25 @@ fn collect_links() -> Vec<LinkTelemetry> {
             } else {
                 LinkKind::Unknown
             };
-            let entry = by_iface.entry(iface.clone()).or_insert_with(|| LinkTelemetry {
-                iface,
-                kind,
-                ip: None,
-                mtu,
-                link_up: !cols[0].ends_with('*'),
-                speed_mbps: if kind == LinkKind::Usb4 {
-                    Some(40_000)
-                } else {
-                    None
-                },
-                rdma_device: None,
-                rx_bytes: 0,
-                tx_bytes: 0,
-                rx_errors: 0,
-                rx_drops: 0,
-            });
+            let entry = by_iface
+                .entry(iface.clone())
+                .or_insert_with(|| LinkTelemetry {
+                    iface,
+                    kind,
+                    ip: None,
+                    mtu,
+                    link_up: !cols[0].ends_with('*'),
+                    speed_mbps: if kind == LinkKind::Usb4 {
+                        Some(40_000)
+                    } else {
+                        None
+                    },
+                    rdma_device: None,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    rx_errors: 0,
+                    rx_drops: 0,
+                });
             if cols[2].starts_with("<Link#") {
                 // Standard macOS `netstat -ibn` link row columns:
                 // Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll

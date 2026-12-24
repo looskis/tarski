@@ -158,12 +158,7 @@ pub fn omarchy_prepare(
     let source_str = source.to_string_lossy().to_string();
     let repo_url = format!("{OMARCHY_REPO}.git");
 
-    let mut clone_args = vec![
-        "clone",
-        "--depth=1",
-        "--single-branch",
-        "--no-checkout",
-    ];
+    let mut clone_args = vec!["clone", "--depth=1", "--single-branch", "--no-checkout"];
     if first_run_only {
         clone_args.extend(["--filter=blob:none", "--sparse"]);
     }
@@ -184,7 +179,13 @@ pub fn omarchy_prepare(
     if first_run_only {
         run_git(
             Some(&source),
-            &["sparse-checkout", "set", "bin", "install/user/first-run", "test/shell.d"],
+            &[
+                "sparse-checkout",
+                "set",
+                "bin",
+                "install/user/first-run",
+                "test/shell.d",
+            ],
         )?;
     }
     run_git(Some(&source), &["checkout", "--quiet", "--detach", &commit])?;

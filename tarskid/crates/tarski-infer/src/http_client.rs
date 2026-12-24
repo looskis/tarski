@@ -2,11 +2,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Minimal zero-dependency HTTP/1.1 client for talking to local `llama-server` / `mlx_lm.server`.
-pub async fn post_json(
-    base_url: &str,
-    path: &str,
-    body: &str,
-) -> Result<(u16, String), String> {
+pub async fn post_json(base_url: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     let stripped = base_url
         .strip_prefix("http://")
         .ok_or_else(|| format!("only http:// backend endpoints are supported, got '{base_url}'"))?;

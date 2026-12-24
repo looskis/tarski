@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tarskid/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('tarskid/Cargo.lock', 'tarskid/Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --manifest-path tarskid/Cargo.toml --all -- --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --manifest-path tarskid/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: Run full workspace test suite
+        run: cargo test --manifest-path tarskid/Cargo.toml --workspace
+
+  hygiene-and-scripts:
+    name: Repo Hygiene & Shell Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enforce zero tracked Python files
+        run: |
+          py_files="$(git ls-files '*.py')"
+          if [[ -n "$py_files" ]]; then
+            echo "Error: Python files are not permitted in this Rust repository:" >&2
+            echo "$py_files" >&2
+            exit 1
+          fi
+      - name: Bash syntax check on OS and packaging scripts
+        run: |
+          for f in os/bin/* os/scripts/*.sh tarskid/scripts/*.sh; do
+            bash -n "$f"
+            echo "OK $f"
+          done
+      - name: Validate JSON manifests
+        run: |
+          for f in ci/*.json upstream/*.json; do
+            jq empty "$f"
+            echo "OK $f"
+          done
+
+  linux-arm64-musl:
+    name: Static Linux ARM64 (musl)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - name: Install Rust + aarch64-unknown-linux-musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+      - name: Cache Cargo registry and musl target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            tarskid/target
+          key: cargo-musl-arm64-${{ hashFiles('tarskid/Cargo.lock', 'tarskid/Cargo.toml') }}
+          restore-keys: cargo-musl-arm64-
+      - name: Build static aarch64-unknown-linux-musl binaries
+        run: |
+          cargo build --manifest-path tarskid/Cargo.toml --release --target aarch64-unknown-linux-musl --bins
+          file tarskid/target/aarch64-unknown-linux-musl/release/tarskid tarskid/target/aarch64-unknown-linux-musl/release/tarski
+      - name: Package M6 Linux ARM64 bundle
+        run: |
+          ./os/scripts/package-m6-linux.sh --bin-dir tarskid/target/aarch64-unknown-linux-musl/release
+          ls -lh tarskid/dist/tarski-os-m6-linux-arm64.tar.gz*

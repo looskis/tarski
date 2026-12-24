@@ -1,5 +1,8 @@
 /build/
-__pycache__/
-*.pyc
+/tarskid/target/
+/tarskid/dist/
+.DS_Store
 .env
-
+.opencode/
+.tarski-lab/
+.tarski-private/
