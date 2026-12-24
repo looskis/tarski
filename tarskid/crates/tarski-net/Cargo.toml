@@ -1,0 +1,16 @@
+[package]
+name = "tarski-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+quinn.workspace = true
+rustls.workspace = true
+serde.workspace = true
+tarski-auth.workspace = true
+tarski-meta.workspace = true
+tarski-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

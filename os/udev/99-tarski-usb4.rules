@@ -1,0 +1,2 @@
+# Auto-tune 40 Gbps USB4 / Thunderbolt links on Apple Silicon Linux when cabled.
+SUBSYSTEM=="net", ACTION=="add|change", KERNEL=="thunderbolt*", RUN+="/usr/local/bin/tarski-usb4-hotplug %k"

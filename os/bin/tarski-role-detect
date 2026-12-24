@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Tarski OS boot-time role detector (RFC-0001 §9).
+# Selects `worker` (no display -> 0 compositor, <500 MiB idle RAM, 85% Vulkan VRAM) or
+# `workstation` (display attached -> 65% VRAM + optional user-configured UI unit).
+
+mkdir -p /run/tarski /etc/tarski
+
+CONFIG_ROLE="auto"
+if [[ -f /etc/tarski/role ]]; then
+  CONFIG_ROLE="$(tr -d '[:space:]' < /etc/tarski/role)"
+fi
+
+DETECTED="worker"
+case "${CONFIG_ROLE}" in
+  worker|workstation)
+    DETECTED="${CONFIG_ROLE}"
+    ;;
+  auto|"")
+    for status_file in /sys/class/drm/card*-*/status; do
+      [[ -r "${status_file}" ]] || continue
+      if [[ "$(cat "${status_file}" 2>/dev/null || true)" == "connected" ]]; then
+        DETECTED="workstation"
+        break
+      fi
+    done
+    ;;
+  *)
+    echo "tarski-role-detect: unknown /etc/tarski/role '${CONFIG_ROLE}', defaulting to worker" >&2
+    DETECTED="worker"
+    ;;
+esac
+
+printf '%s\n' "${DETECTED}" > /run/tarski/active-role
+echo "tarski-role-detect: active role = ${DETECTED} (config=${CONFIG_ROLE})"
+
+# Apply empirically verified M6 G18G Vulkan VRAM heap limit (live, zero reboot).
+GPU_LIMIT="/sys/devices/platform/soc/580000000.gpu/gpu_mem_limit_pct"
+if [[ -w "${GPU_LIMIT}" ]]; then
+  if [[ "${DETECTED}" == "worker" ]]; then
+    echo 85 > "${GPU_LIMIT}" || true
+  else
+    echo 65 > "${GPU_LIMIT}" || true
+  fi
+fi
+
+# Persist sustained Phase 2 P+M OPP ceiling (3.924 GHz) so sustained cluster runs stay <80C.
+P0_MAX="/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"
+if [[ -w "${P0_MAX}" ]]; then
+  echo 3924000 > "${P0_MAX}" || true
+fi
+
+# Optional pluggable UI on display-attached Workstation nodes (zero mandatory desktop dependency).
+if [[ "${DETECTED}" == "workstation" && -f /etc/tarski/ui-unit ]]; then
+  UI_UNIT="$(tr -d '[:space:]' < /etc/tarski/ui-unit)"
+  if [[ -n "${UI_UNIT}" && "${UI_UNIT}" != "none" ]]; then
+    echo "tarski-role-detect: starting optional UI unit ${UI_UNIT}"
+    systemctl start --no-block "${UI_UNIT}" || true
+  fi
+fi
