@@ -82,7 +82,7 @@ Both workers must finish retaining their programs before either starts its timed
 | `resident_calls_per_sec` | Total calls divided by the interval from the first timed loop start through the last timed loop finish. This includes any requested output checks. |
 | `overlap_ms` | Time common to the two host-side loops. This measures concurrent demand. Device execution can occupy only part of that interval. |
 
-The [host test](../tools/tests/test_ane_bench.py) uses simulated device results to exercise the CLI, failure handling and verification. It can run with `python3 tools/tests/test_ane_bench.py` on a host with a C11 compiler and pthreads.
+The [host test](../tarskid/bin/tarski/tests/ane_bench_cli.rs) uses simulated device results to exercise the CLI, failure handling and verification. It runs natively via `cargo test --manifest-path tarskid/Cargo.toml --test ane_bench_cli` on any host with Rust, a C11 compiler, and pthreads.
 
 ## Remaining Scope
 

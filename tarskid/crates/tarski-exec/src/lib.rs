@@ -5,7 +5,10 @@ pub mod macos;
 pub mod microvm;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static EXEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use tarski_proto::{ExecRequest, ExecResult, NodeId, SandboxTier};
 use thiserror::Error;
@@ -56,18 +59,19 @@ impl ExecRunner {
             return Err(ExecError::EmptyCommand);
         }
         std::fs::create_dir_all(workdir)?;
+        let seq = EXEC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let job_tmp = self
             .scratch_root
-            .join(format!("job_{}", tarski_proto::now_unix_ms()));
+            .join(format!("job_{}_{seq}", tarski_proto::now_unix_ms()));
         std::fs::create_dir_all(&job_tmp)?;
 
         if req.sandbox == SandboxTier::TierB {
             let vmm = CloudHypervisorBackend::default();
-            if !vmm.is_available() {
+            if let Err(reason) = vmm.availability_reason() {
                 let _ = std::fs::remove_dir_all(&job_tmp);
                 return Err(ExecError::SandboxUnavailable(
                     SandboxTier::TierB,
-                    "cloud-hypervisor / /dev/kvm not present on this host (use TierA or schedule onto a KVM Linux peer)".into(),
+                    format!("{reason} (use TierA or schedule onto a KVM Linux peer)"),
                 ));
             }
         }
@@ -79,7 +83,13 @@ impl ExecRunner {
         let outcome = macos::run_seatbelt(req, workdir, &job_tmp, timeout).await;
 
         #[cfg(target_os = "linux")]
-        let outcome = linux::run_linux_sandbox(req, workdir, &job_tmp, timeout).await;
+        let outcome = if req.sandbox == SandboxTier::TierB {
+            CloudHypervisorBackend::default()
+                .run_exec(req, workdir, &job_tmp, timeout)
+                .await
+        } else {
+            linux::run_linux_sandbox(req, workdir, &job_tmp, timeout).await
+        };
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let outcome = run_basic(req, workdir, &job_tmp, timeout).await;

@@ -1,0 +1,70 @@
+{
+  "name": "tarski-hybrid-tier-ab-ci",
+  "tenant": "ci",
+  "priority": "p2_swarm_batch",
+  "sandbox": "tier_a",
+  "isolate_forks": true,
+  "jobs": [
+    {
+      "id": "kvm-microvm-node-a",
+      "sandbox": "tier_b",
+      "cmd": [
+        "/bin/sh",
+        "-ec",
+        "uname -srm && test -f tools/ci-kvm-pipeline.json && echo KVM_ISOLATED_OK > .kvm-a.txt && cat .kvm-a.txt"
+      ],
+      "mem_mib": 512,
+      "timeout_secs": 30
+    },
+    {
+      "id": "kvm-microvm-node-b",
+      "sandbox": "tier_b",
+      "cmd": [
+        "/bin/sh",
+        "-ec",
+        "uname -srm && test -f os/systemd/tarskid.service && echo KVM_ISOLATED_OK > .kvm-b.txt && cat .kvm-b.txt"
+      ],
+      "mem_mib": 512,
+      "timeout_secs": 30
+    },
+    {
+      "id": "c-compile-ane-bench",
+      "sandbox": "tier_a",
+      "cmd": [
+        "/bin/sh",
+        "-ec",
+        "mkdir -p .ci-tmp && cat > .ci-tmp/ane_h18_res_uapi.h <<'EOF'\n#define ANE_H18_RES_ABI_VERSION 1\n#define ANE_H18_IOC_RETAIN_MEM 1\n#define ANE_H18_IOC_FREE 2\nstruct ane_h18_res_retain_mem { uint64_t version, data_ptr, data_len, bufs, text, text_const, kern, kern_slot, handle; };\nstruct ane_h18_res_free_req { uint64_t version, handle; };\nEOF\ncat > .ci-tmp/ane_h18_resident.h <<'EOF'\nstruct ane_h18_resident_result { uint64_t latency_ns, digest; };\nstruct ane_h18_resident_io { const void *input; void *output; uint32_t input_id, input_bytes, output_id, output_bytes; };\nstatic int ane_h18_resident_open(const char *n){ (void)n; return -1; }\nstatic int ane_h18_resident_call(int f, uint64_t h, struct ane_h18_resident_result *r){ (void)f;(void)h;(void)r; return 0; }\nstatic int ane_h18_resident_call_io(int f, uint64_t h, const struct ane_h18_resident_io *i, struct ane_h18_resident_result *r){ (void)f;(void)h;(void)i;(void)r; return 0; }\nEOF\nTMPDIR=\"$PWD/.ci-tmp\" gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread -I .ci-tmp tools/tarski-ane-bench.c -lm -o .ci-tmp/tarski-ane-bench && uname -nm"
+      ],
+      "mem_mib": 512,
+      "timeout_secs": 60
+    },
+    {
+      "id": "os-scripts-bash-lint",
+      "sandbox": "tier_a",
+      "cmd": [
+        "/bin/sh",
+        "-ec",
+        "for f in os/bin/* os/scripts/*.sh; do bash -n \"$f\"; done && echo LINT_OK && uname -nm"
+      ],
+      "mem_mib": 256,
+      "timeout_secs": 30
+    },
+    {
+      "id": "wave2-kvm-gate",
+      "sandbox": "tier_b",
+      "needs": [
+        "kvm-microvm-node-a",
+        "kvm-microvm-node-b",
+        "c-compile-ane-bench",
+        "os-scripts-bash-lint"
+      ],
+      "cmd": [
+        "/bin/sh",
+        "-ec",
+        "echo ALL_TIER_A_AND_TIER_B_KVM_GATES_PASSED && uname -sr"
+      ],
+      "mem_mib": 512,
+      "timeout_secs": 30
+    }
+  ]
+}

@@ -2,7 +2,20 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_tmp_path(dst: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cas".into());
+    dst.with_file_name(format!(".{name}.tmp.{pid}.{seq}"))
+}
 
 use tarski_proto::{
     BLOB_CHUNK_SIZE, BlobManifest, Digest, WorkspaceManifest, decode_cbor, encode_cbor,
@@ -150,7 +163,7 @@ impl CasStore {
             if let Some(parent) = dst_blob.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let tmp_blob = dst_blob.with_extension("tmp");
+            let tmp_blob = unique_tmp_path(&dst_blob);
             let m = cow_clone_file(src_path, &tmp_blob)?;
             fs::rename(&tmp_blob, &dst_blob)?;
             m
@@ -165,7 +178,7 @@ impl CasStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let tmp = unique_tmp_path(&path);
         fs::write(&tmp, encode_cbor(manifest)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
@@ -226,7 +239,7 @@ impl CasStore {
         if !src.exists() {
             return Err(CasError::NotFound(manifest_digest.to_string()));
         }
-        let tmp = dst_path.with_extension("tarski_tmp");
+        let tmp = unique_tmp_path(dst_path);
         let method = cow_clone_file(&src, &tmp)?;
         fs::rename(&tmp, dst_path)?;
         Ok(method)
@@ -376,7 +389,7 @@ impl CasStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let tmp = unique_tmp_path(&path);
         fs::write(&tmp, data)?;
         fs::rename(&tmp, &path)?;
         Ok(digest)
@@ -416,7 +429,7 @@ impl CasStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let tmp = unique_tmp_path(&path);
         fs::write(&tmp, encode_cbor(manifest)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
@@ -530,5 +543,25 @@ mod tests {
         let out = dir2.path().join("materialized.gguf");
         cas2.materialize_blob(manifest.manifest_digest, &out).unwrap();
         assert_eq!(fs::read(&out).unwrap(), payload);
+    }
+
+    #[test]
+    fn concurrent_put_chunk_has_no_tmp_rename_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = std::sync::Arc::new(CasStore::open(dir.path()).unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cas = cas.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..32u32 {
+                    let data = format!("concurrent-chunk-payload-{i}").into_bytes();
+                    let d = cas.put_chunk(&data).unwrap();
+                    assert_eq!(cas.get_chunk(d).unwrap().unwrap(), data);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

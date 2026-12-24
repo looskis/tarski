@@ -1,6 +1,13 @@
+mod ci_runner;
+mod upstream;
+
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use tarski_net::usb4::{
+    OfflineModelClass, OfflinePlanArgs, build_linux_tune_commands, check_memory_budget,
+    generate_offline_plan,
+};
 use tarski_proto::{
     ChatMessage, ExecRequest, InferBackendKind, InferPoolSpec, InferRequest, InferTier, JobChannel,
     JobId, LocalRequest, LocalResponse, ModelArchProfile, NodeId, OsKind, PriorityClass, RaftRole,
@@ -152,6 +159,21 @@ impl From<SandboxArg> for SandboxTier {
     }
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum OfflineModelClassArg {
+    Gemma4,
+    Inkling2,
+}
+
+impl From<OfflineModelClassArg> for OfflineModelClass {
+    fn from(m: OfflineModelClassArg) -> Self {
+        match m {
+            OfflineModelClassArg::Gemma4 => OfflineModelClass::Gemma4,
+            OfflineModelClassArg::Inkling2 => OfflineModelClass::Inkling2,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "tarski", about = "Tarski OS cluster, CAS, CoW workspace & swarm CLI")]
 struct Cli {
@@ -217,6 +239,16 @@ enum Command {
         #[command(subcommand)]
         sub: JobCmd,
     },
+    /// Physics-aware multi-node distributed CI DAG runner (native Rust, zero Python).
+    Ci {
+        #[command(subcommand)]
+        sub: CiCmd,
+    },
+    /// Upstream source pin verification and patch preparation (replaces tools/omarchy.py).
+    Upstream {
+        #[command(subcommand)]
+        sub: UpstreamCmd,
+    },
     /// Increment and broadcast the cluster-wide capability revocation epoch.
     Revoke {
         #[arg(long, default_value = "operator revocation")]
@@ -253,6 +285,106 @@ enum FabricCmd {
         gpu_mem_limit_pct: Option<u8>,
         #[arg(long)]
         apply: bool,
+    },
+    /// Offline 2-to-N USB4 daisy-chain subnet, route, and RPC planner (no daemon required).
+    OfflinePlan {
+        #[arg(long, default_value_t = 2)]
+        nodes: usize,
+        #[arg(long, value_enum, default_value = "gemma4")]
+        model_class: OfflineModelClassArg,
+        #[arg(long)]
+        model_gib: Option<f64>,
+        #[arg(long, default_value_t = 12.0)]
+        usable_ram_gib: f64,
+        #[arg(long, default_value = "./build/bin")]
+        bin_dir: String,
+        #[arg(long, default_value = "./model.gguf")]
+        model_path: String,
+        #[arg(long, default_value = "Vulkan0")]
+        worker_device: String,
+        #[arg(long, default_value_t = 9)]
+        threads: u32,
+        #[arg(long, default_value_t = 50052)]
+        base_port: u16,
+        #[arg(long, default_value_t = 4096)]
+        ctx: u32,
+        #[arg(long, default_value_t = 4)]
+        slots: u32,
+    },
+    /// Estimate symmetric 1/N per-node RAM budget for a distributed model (no daemon required).
+    Budget {
+        #[arg(long, default_value_t = 2)]
+        nodes: usize,
+        #[arg(long)]
+        model_gib: f64,
+        #[arg(long, value_enum, default_value = "gemma4")]
+        model_class: OfflineModelClassArg,
+        #[arg(long, default_value_t = 12.0)]
+        usable_ram_gib: f64,
+    },
+    /// Offline Linux USB4 NHI IRQ, governor, sysctl, MTU, and RDMA tuner (no daemon required).
+    TuneLocal {
+        #[arg(long, default_value = "thunderbolt0")]
+        iface: String,
+        #[arg(long, default_value = "5,6")]
+        irq_cpus: String,
+        #[arg(long, value_enum)]
+        peer_os: Option<PeerOsArg>,
+        #[arg(long)]
+        gpu_mem_limit_pct: Option<u8>,
+        #[arg(long)]
+        forward: bool,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CiCmd {
+    /// Run a distributed CI pipeline JSON across healthy cluster nodes using CoW workspaces.
+    Run {
+        #[arg(long)]
+        pipeline: PathBuf,
+        #[arg(long)]
+        from_dir: Option<PathBuf>,
+        #[arg(long)]
+        ws: Option<WorkspaceId>,
+        #[arg(long)]
+        no_ledger: bool,
+        #[arg(long)]
+        show_output: bool,
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpstreamCmd {
+    /// Check or prepare the pinned optional Omarchy desktop source checkout.
+    Omarchy {
+        #[command(subcommand)]
+        sub: OmarchyCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OmarchyCmd {
+    /// Compare the pinned Omarchy commit against GitHub's latest release.
+    Status {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+    },
+    /// Clone and apply Tarski's Omarchy patches into a new destination directory.
+    Prepare {
+        destination: PathBuf,
+        #[arg(long)]
+        first_run_only: bool,
+        #[arg(long, conflicts_with = "latest")]
+        tag: Option<String>,
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
     },
 }
 
@@ -544,6 +676,145 @@ async fn run(cli: Cli) -> Result<(), String> {
                 peer_os: peer_os.map(Into::into),
                 gpu_mem_limit_pct,
                 apply,
+            },
+            FabricCmd::OfflinePlan {
+                nodes,
+                model_class,
+                model_gib,
+                usable_ram_gib,
+                bin_dir,
+                model_path,
+                worker_device,
+                threads,
+                base_port,
+                ctx,
+                slots,
+            } => {
+                let plan = generate_offline_plan(&OfflinePlanArgs {
+                    nodes,
+                    model_class: model_class.into(),
+                    model_gib,
+                    usable_ram_gib,
+                    bin_dir,
+                    model_path,
+                    worker_device,
+                    threads,
+                    base_port,
+                    ctx,
+                    slots,
+                })?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            FabricCmd::Budget {
+                nodes,
+                model_gib,
+                model_class,
+                usable_ram_gib,
+            } => {
+                let budget = check_memory_budget(
+                    nodes,
+                    model_gib,
+                    model_class.into(),
+                    usable_ram_gib,
+                    1.2,
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&budget).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            FabricCmd::TuneLocal {
+                iface,
+                irq_cpus,
+                peer_os,
+                gpu_mem_limit_pct,
+                forward,
+                apply,
+            } => {
+                let interrupts = std::fs::read_to_string("/proc/interrupts").unwrap_or_default();
+                let cmds = build_linux_tune_commands(
+                    &iface,
+                    &irq_cpus,
+                    peer_os.map(Into::into),
+                    gpu_mem_limit_pct,
+                    forward,
+                    &interrupts,
+                );
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&cmds).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("# Tarski OS USB4 Low-Latency Tuning Actions");
+                    for c in &cmds {
+                        println!("{c}");
+                    }
+                }
+                if apply {
+                    for c in &cmds {
+                        let shell_cmd = c.split("  #").next().unwrap_or(c);
+                        let status = std::process::Command::new("sh")
+                            .args(["-c", shell_cmd])
+                            .status()
+                            .map_err(|e| e.to_string())?;
+                        if !status.success() {
+                            return Err(format!("tuning command failed: {shell_cmd}"));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        },
+        Command::Ci { sub } => match sub {
+            CiCmd::Run {
+                pipeline,
+                from_dir,
+                ws,
+                no_ledger,
+                show_output,
+                report_json,
+            } => {
+                return ci_runner::run_ci_pipeline(
+                    &cli.socket,
+                    ci_runner::CiRunOptions {
+                        pipeline_path: pipeline,
+                        from_dir,
+                        base_ws: ws,
+                        record_ledger: !no_ledger,
+                        show_output,
+                        report_json,
+                        emit_json: cli.json,
+                    },
+                )
+                .await;
+            }
+        },
+        Command::Upstream { sub } => match sub {
+            UpstreamCmd::Omarchy { sub } => match sub {
+                OmarchyCmd::Status { repo_root } => {
+                    return upstream::omarchy_status(repo_root.as_deref());
+                }
+                OmarchyCmd::Prepare {
+                    destination,
+                    first_run_only,
+                    tag,
+                    latest,
+                    repo_root,
+                } => {
+                    return upstream::omarchy_prepare(
+                        repo_root.as_deref(),
+                        &destination,
+                        tag.as_deref(),
+                        latest,
+                        first_run_only,
+                    );
+                }
             },
         },
         Command::Cas { sub } => match sub {

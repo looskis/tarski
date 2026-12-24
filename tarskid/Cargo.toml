@@ -11,6 +11,7 @@ members = [
     "crates/tarski-infer",
     "crates/tarski-exec",
     "crates/tarski-net",
+    "crates/tarski-ci",
     "bin/tarskid",
     "bin/tarski",
 ]
@@ -56,3 +57,4 @@ tarski-sched = { path = "crates/tarski-sched" }
 tarski-infer = { path = "crates/tarski-infer" }
 tarski-exec = { path = "crates/tarski-exec" }
 tarski-net = { path = "crates/tarski-net" }
+tarski-ci = { path = "crates/tarski-ci" }
