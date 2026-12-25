@@ -14,23 +14,24 @@ use tarski_proto::{NodeReadinessState, NodeReservationSummary, SandboxTier};
 static BOOT_ID: OnceLock<String> = OnceLock::new();
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Stable per-boot host identity (Linux `/proc/sys/kernel/random/boot_id` or process-boot UUID).
-/// A reboot changes `boot_id`, invalidating prior scheduling promises.
+/// Stable per-daemon-incarnation boot identity (`<kernel_boot_id>:p<pid>-<start_ms>` on Linux,
+/// or `boot-<pid>-<start_ms>` elsewhere).
+///
+/// Changes on BOTH a kernel reboot and a `tarskid` daemon restart so peers immediately detect
+/// daemon restarts via `HeartbeatOutcome::RebootDetected`, accept the new `report_seq = 1`, and
+/// invalidate any in-memory scheduling promises from the prior daemon incarnation.
 pub fn local_boot_id() -> &'static str {
     BOOT_ID
         .get_or_init(|| {
+            let incarnation = format!("p{}-{}", std::process::id(), tarski_proto::now_unix_ms());
             #[cfg(target_os = "linux")]
             if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                    return format!("{trimmed}:{incarnation}");
                 }
             }
-            format!(
-                "boot-{}-{}",
-                std::process::id(),
-                tarski_proto::now_unix_ms()
-            )
+            format!("boot-{incarnation}")
         })
         .as_str()
 }
@@ -261,5 +262,12 @@ mod tests {
         let t = collect_local_telemetry(NodeId::from_bytes([0x01; 32]));
         assert!(t.mem_total_mib > 0, "expected real host mem_total_mib > 0");
         assert!(t.ts_ms > 0);
+        let pid_marker = format!("p{}-", std::process::id());
+        assert!(
+            t.boot_id.contains(&pid_marker),
+            "boot_id must include per-daemon incarnation marker '{pid_marker}': {}",
+            t.boot_id
+        );
+        assert_eq!(t.boot_id, local_boot_id());
     }
 }
