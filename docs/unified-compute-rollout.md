@@ -109,7 +109,71 @@ Verify:
 
 ---
 
-## 6. Instant Rollback Procedure
+## 6. USB4 Multi-Hop Daisy-Chain Forwarding & Opt-In TSO Toggle
+
+When running concurrent bulk `tarski-cas/1` fan-out transfers across a multi-hop USB4 daisy chain (`MTU 9000`, `TCP MSS 8948`), Linux TCP segmentation offload (`tso`) on the sending `thunderbolt*` interface can trigger rising IPv4 fragmentation failures (`IpFragFails`) on intermediate forwarding nodes. When this happens, active multi-hop flows collapse to `cwnd 1–3` with `12–15%` retransmissions and stall around `~2 MB/s` per flow. Disabling TSO (`ethtool -K <iface> tso off`) on the sender's `thunderbolt*` link stops `IpFragFails` growth immediately and restores multi-hop concurrent fan-out completion to a few seconds.
+
+Because direct single-hop links do not exhibit this failure, `os/bin/tarski-usb4-hotplug` leaves kernel TSO settings **untouched by default** and exposes an **opt-in, reversible** override.
+
+### 6.1 Scoped Diagnostic Check (Read-Only)
+
+Run before and during a multi-hop CAS transfer:
+
+```sh
+# On intermediate forwarding hops (check whether IpFragFails rises during transfer):
+nstat -az IpFragFails
+
+# On the sending node (inspect MSS, cwnd, and retransmissions on USB4 flows):
+ss -ti dst 10.42.0.0/16
+
+# On the sending node (inspect current TSO offload state):
+ethtool -k thunderbolt0 | grep tcp-segmentation-offload
+```
+
+### 6.2 Opt-In Provisioning & One-Shot Test
+
+To test live without persisting across hotplug or reboot:
+
+```sh
+sudo ethtool -K thunderbolt0 tso off
+```
+
+To persist the setting via `os/bin/tarski-usb4-hotplug`, configure one of the following opt-in sources (evaluated in precedence order; accepted values are `off` or `on`, comments starting with `#` are ignored):
+
+1. Environment override: `TARSKI_USB4_TSO=off|on`
+2. Peer-keyed file (**recommended** — survives `thunderbolt0`/`thunderbolt1` re-enumeration): `/etc/tarski/usb4-peer-<peer>.tso`
+3. Interface-keyed file: `/etc/tarski/usb4-<iface>.tso`
+4. Global USB4 opt-in file: `/etc/tarski/usb4-tso`
+
+Example (peer-keyed opt-in on a sender node):
+
+```sh
+echo "off" | sudo tee /etc/tarski/usb4-peer-<peer>.tso >/dev/null
+sudo /usr/local/bin/tarski-usb4-hotplug thunderbolt0
+ethtool -k thunderbolt0 | grep tcp-segmentation-offload
+```
+
+Verify the hotplug parser and precedence locally without modifying any host interface:
+
+```sh
+bash os/scripts/test-usb4-hotplug-tso.sh
+```
+
+### 6.3 Instant TSO Rollback
+
+Restore kernel TSO immediately and remove the opt-in file:
+
+```sh
+sudo ethtool -K thunderbolt0 tso on
+sudo rm -f /etc/tarski/usb4-peer-<peer>.tso /etc/tarski/usb4-thunderbolt0.tso /etc/tarski/usb4-tso
+ethtool -k thunderbolt0 | grep tcp-segmentation-offload
+```
+
+Alternatively, write `on` into the active `.tso` file, run `sudo /usr/local/bin/tarski-usb4-hotplug thunderbolt0`, and then remove the file to return to default kernel-managed TSO.
+
+---
+
+## 7. Instant Rollback Procedure (Cluster State)
 
 Because prior state directories were preserved untouched under `/var/lib/tarski.pre-unified.<timestamp>`:
 
@@ -124,7 +188,7 @@ Every node returns immediately to its exact prior identity, Cluster CA, SQLite R
 
 ---
 
-## 7. Operator Decisions Required Before Live Rollout
+## 8. Operator Decisions Required Before Live Rollout
 
 1. **Pilot node pair & network interface:** Which two nodes form Phase 1, and whether `tarskid` binds to the LAN interface or USB4 `/30` fabric interface.
 2. **Quorum choice for node 4:** Confirm recommended `3 voters + 1 learner` vs `4 voters`.
