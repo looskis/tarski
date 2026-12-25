@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tarski_cas::{CasError, CasStore};
 use tarski_proto::{
     CowFsKind, DiffChangeKind, Digest, MergeConflict, SnapId, TenantId, WorkspaceDiffEntry,
-    WorkspaceFileEntry, WorkspaceId, WorkspaceManifest, WorkspaceSnapRecord,
+    WorkspaceEntryKind, WorkspaceFileEntry, WorkspaceId, WorkspaceManifest, WorkspaceSnapRecord,
 };
 use thiserror::Error;
 
@@ -392,6 +392,36 @@ fn materialize_file_from_chunks(
     entry: &WorkspaceFileEntry,
     cas: &CasStore,
 ) -> Result<(), WorkspaceError> {
+    match &entry.kind {
+        WorkspaceEntryKind::Directory => {
+            fs::create_dir_all(dst)?;
+            #[cfg(unix)]
+            if entry.mode != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dst, fs::Permissions::from_mode(entry.mode & 0o777));
+            }
+            return Ok(());
+        }
+        WorkspaceEntryKind::Symlink { target } => {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if dst.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(dst);
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, dst)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::write(dst, target.as_bytes())?;
+            }
+            return Ok(());
+        }
+        WorkspaceEntryKind::Regular => {}
+    }
+
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -419,23 +449,32 @@ fn materialize_file_from_chunks(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = (entry.mode & 0o777) | 0o200;
+        let mode = if entry.mode == 0 {
+            0o644
+        } else {
+            entry.mode & 0o777
+        };
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
     fs::rename(&tmp, dst)?;
     Ok(())
 }
 
-fn walk_files_sorted(cur: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(crate) fn walk_entries_sorted(cur: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(cur)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let ty = entry.file_type()?;
         let path = entry.path();
-        if ty.is_dir() {
-            walk_files_sorted(&path, out)?;
-        } else if ty.is_file() {
+        if ty.is_symlink() || ty.is_file() {
             out.push(path);
+        } else if ty.is_dir() {
+            let before = out.len();
+            walk_entries_sorted(&path, out)?;
+            if out.len() == before {
+                // Preserve empty directories explicitly.
+                out.push(path);
+            }
         }
     }
     Ok(())
@@ -455,67 +494,126 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 }
 
 fn index_tree_readonly(root: &Path) -> Result<Vec<WorkspaceFileEntry>, WorkspaceError> {
-    let mut abs_files = Vec::new();
-    walk_files_sorted(root, &mut abs_files)?;
-    let mut out = Vec::with_capacity(abs_files.len());
-    for abs in abs_files {
+    let mut abs_entries = Vec::new();
+    walk_entries_sorted(root, &mut abs_entries)?;
+    let mut out = Vec::with_capacity(abs_entries.len());
+    for abs in abs_entries {
         let rel = abs
             .strip_prefix(root)
             .map_err(|e| WorkspaceError::InvalidPath(e.to_string()))?
             .to_string_lossy()
             .replace('\\', "/");
-        let meta = fs::metadata(&abs)?;
-        let data = fs::read(&abs)?;
-        out.push(WorkspaceFileEntry {
-            path: rel,
-            size: data.len() as u64,
-            mode: file_mode(&meta),
-            digest: Digest::hash(&data),
-            chunks: Vec::new(),
-        });
+        let meta = fs::symlink_metadata(&abs)?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&abs)?.to_string_lossy().into_owned();
+            out.push(WorkspaceFileEntry {
+                path: rel,
+                size: target.len() as u64,
+                mode: 0o777,
+                digest: Digest::hash(target.as_bytes()),
+                chunks: Vec::new(),
+                kind: WorkspaceEntryKind::Symlink { target },
+            });
+        } else if meta.file_type().is_dir() {
+            out.push(WorkspaceFileEntry {
+                path: rel,
+                size: 0,
+                mode: file_mode(&meta),
+                digest: Digest::hash(b"tarski-dir-v1"),
+                chunks: Vec::new(),
+                kind: WorkspaceEntryKind::Directory,
+            });
+        } else {
+            let data = fs::read(&abs)?;
+            out.push(WorkspaceFileEntry {
+                path: rel,
+                size: data.len() as u64,
+                mode: file_mode(&meta),
+                digest: Digest::hash(&data),
+                chunks: Vec::new(),
+                kind: WorkspaceEntryKind::Regular,
+            });
+        }
     }
     Ok(out)
 }
 
-fn index_tree_into_cas(root: &Path, cas: &CasStore) -> Result<WorkspaceManifest, WorkspaceError> {
-    let mut abs_files = Vec::new();
-    walk_files_sorted(root, &mut abs_files)?;
+pub(crate) fn index_tree_into_cas(
+    root: &Path,
+    cas: &CasStore,
+) -> Result<WorkspaceManifest, WorkspaceError> {
+    let mut abs_entries = Vec::new();
+    walk_entries_sorted(root, &mut abs_entries)?;
 
-    let mut files = Vec::with_capacity(abs_files.len());
+    let mut files = Vec::with_capacity(abs_entries.len());
     let mut total_bytes = 0u64;
     let mut tree_hasher = blake3::Hasher::new();
     tree_hasher.update(b"tarski-ws-manifest-v1\0");
 
-    for abs in abs_files {
+    for abs in abs_entries {
         let rel = abs
             .strip_prefix(root)
             .map_err(|e| WorkspaceError::InvalidPath(e.to_string()))?
             .to_string_lossy()
             .replace('\\', "/");
-        let meta = fs::metadata(&abs)?;
-        let mode = file_mode(&meta);
-        let data = fs::read(&abs)?;
-        let size = data.len() as u64;
-        let file_digest = Digest::hash(&data);
-        let mut chunk_digests = Vec::new();
-        for slice in chunk_bytes(&data) {
-            chunk_digests.push(cas.put_chunk(slice)?);
-        }
-
-        tree_hasher.update(rel.as_bytes());
-        tree_hasher.update(&[0]);
-        tree_hasher.update(&mode.to_le_bytes());
-        tree_hasher.update(&size.to_le_bytes());
-        tree_hasher.update(file_digest.as_bytes());
-
-        total_bytes += size;
-        files.push(WorkspaceFileEntry {
-            path: rel,
-            size,
-            mode,
-            digest: file_digest,
-            chunks: chunk_digests,
-        });
+        let meta = fs::symlink_metadata(&abs)?;
+        let entry = if meta.file_type().is_symlink() {
+            let target = fs::read_link(&abs)?.to_string_lossy().into_owned();
+            let digest = Digest::hash(target.as_bytes());
+            tree_hasher.update(b"L");
+            tree_hasher.update(rel.as_bytes());
+            tree_hasher.update(&[0]);
+            tree_hasher.update(target.as_bytes());
+            tree_hasher.update(&[0]);
+            WorkspaceFileEntry {
+                path: rel,
+                size: target.len() as u64,
+                mode: 0o777,
+                digest,
+                chunks: Vec::new(),
+                kind: WorkspaceEntryKind::Symlink { target },
+            }
+        } else if meta.file_type().is_dir() {
+            let mode = file_mode(&meta);
+            let digest = Digest::hash(b"tarski-dir-v1");
+            tree_hasher.update(b"D");
+            tree_hasher.update(rel.as_bytes());
+            tree_hasher.update(&[0]);
+            tree_hasher.update(&mode.to_le_bytes());
+            WorkspaceFileEntry {
+                path: rel,
+                size: 0,
+                mode,
+                digest,
+                chunks: Vec::new(),
+                kind: WorkspaceEntryKind::Directory,
+            }
+        } else {
+            let mode = file_mode(&meta);
+            let data = fs::read(&abs)?;
+            let size = data.len() as u64;
+            let file_digest = Digest::hash(&data);
+            let mut chunk_digests = Vec::new();
+            for slice in chunk_bytes(&data) {
+                chunk_digests.push(cas.put_chunk(slice)?);
+            }
+            tree_hasher.update(b"F");
+            tree_hasher.update(rel.as_bytes());
+            tree_hasher.update(&[0]);
+            tree_hasher.update(&mode.to_le_bytes());
+            tree_hasher.update(&size.to_le_bytes());
+            tree_hasher.update(file_digest.as_bytes());
+            total_bytes += size;
+            WorkspaceFileEntry {
+                path: rel,
+                size,
+                mode,
+                digest: file_digest,
+                chunks: chunk_digests,
+                kind: WorkspaceEntryKind::Regular,
+            }
+        };
+        files.push(entry);
     }
 
     Ok(WorkspaceManifest {
@@ -523,6 +621,18 @@ fn index_tree_into_cas(root: &Path, cas: &CasStore) -> Result<WorkspaceManifest,
         files,
         total_bytes,
     })
+}
+
+pub(crate) fn materialize_workspace_entry(
+    dst: &Path,
+    entry: &WorkspaceFileEntry,
+    cas: &CasStore,
+) -> Result<(), WorkspaceError> {
+    materialize_file_from_chunks(dst, entry, cas)
+}
+
+pub(crate) fn safe_join_rel(root: &Path, rel: &str) -> Result<PathBuf, WorkspaceError> {
+    safe_join(root, rel)
 }
 
 #[cfg(test)]

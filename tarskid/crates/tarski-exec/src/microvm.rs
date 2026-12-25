@@ -201,13 +201,26 @@ impl CloudHypervisorBackend {
             "console=ttyAMA0 quiet rdinit=/init tarski_vm_exec=1".to_string()
         };
 
+        let requested_vcpus = req
+            .resources
+            .as_ref()
+            .map(|r| r.cpu_slots)
+            .unwrap_or(2)
+            .clamp(1, 10);
+        let requested_mem_mib = req
+            .resources
+            .as_ref()
+            .map(|r| r.memory_mib)
+            .unwrap_or(req.memory_max_mib)
+            .clamp(256, 10_240);
+
         let spec = MicroVmSpec {
             kernel_path,
             initramfs_path,
             rootfs_path,
             workspace_virtiofs_sock: sock_path.clone(),
-            vcpus: 2,
-            memory_mib: req.memory_max_mib.clamp(256, 4096),
+            vcpus: requested_vcpus,
+            memory_mib: requested_mem_mib,
             cmdline,
         };
 

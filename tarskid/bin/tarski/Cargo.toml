@@ -11,5 +11,6 @@ serde_json.workspace = true
 tarski-ci.workspace = true
 tarski-net.workspace = true
 tarski-proto.workspace = true
+tarski-ws.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

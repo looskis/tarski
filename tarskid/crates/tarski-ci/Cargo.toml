@@ -9,7 +9,9 @@ serde.workspace = true
 serde_json.workspace = true
 tarski-proto.workspace = true
 tarski-sched.workspace = true
+tarski-ws.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+tarski-cas.workspace = true
 tempfile.workspace = true
