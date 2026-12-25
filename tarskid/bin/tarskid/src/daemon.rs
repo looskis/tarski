@@ -249,6 +249,8 @@ struct DaemonState {
     cached_rev_epoch: AtomicU64,
 }
 
+const READ_AFTER_WRITE_WAIT: Duration = Duration::from_secs(5);
+
 impl DaemonState {
     fn sync_rev_epoch_from_store(&self) -> u64 {
         let store_epoch = self.meta.reader().rev_epoch().unwrap_or(1);
@@ -261,7 +263,126 @@ impl DaemonState {
         self.sync_rev_epoch_from_store()
     }
 
-    /// Execute a Raft write locally if leader, otherwise forward over mTLS to the current leader.
+    /// Bounded event-driven wait until a leader-committed `MetaResponse` is applied to this
+    /// follower/learner's local SQLite state machine (guarantees read-your-writes visibility).
+    async fn wait_for_local_visibility(
+        &self,
+        resp: &MetaResponse,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let visible = match resp {
+            MetaResponse::Workspace(w) => {
+                let wid = w.id;
+                let head = w.head_snap_id;
+                let updated = w.updated_at_ms;
+                self.meta
+                    .wait_for_local_state(timeout, move |r| {
+                        r.get_workspace(wid).ok().flatten().is_some_and(|local| {
+                            local.updated_at_ms >= updated
+                                && (head.is_none() || local.head_snap_id == head)
+                        })
+                    })
+                    .await
+            }
+            MetaResponse::Snapshot(s) => {
+                let sid = s.snap_id;
+                let wid = s.workspace_id;
+                let created = s.created_at_ms;
+                self.meta
+                    .wait_for_local_state(timeout, move |r| {
+                        let snap_ok = r.get_snapshot(sid).ok().flatten().is_some();
+                        let ws_ok = r.get_workspace(wid).ok().flatten().is_some_and(|w| {
+                            w.head_snap_id == Some(sid)
+                                || (w.head_snap_id.is_some() && w.updated_at_ms >= created)
+                        });
+                        snap_ok && ws_ok
+                    })
+                    .await
+            }
+            MetaResponse::Tenant(t) => {
+                let tid = t.id;
+                self.meta
+                    .wait_for_local_state(timeout, move |r| {
+                        r.list_tenants()
+                            .ok()
+                            .is_some_and(|list| list.iter().any(|x| x.id == tid))
+                    })
+                    .await
+            }
+            MetaResponse::Job(j) => {
+                let jid = j.id;
+                let min_events = j.events.len();
+                self.meta
+                    .wait_for_local_state(timeout, move |r| {
+                        r.get_job(jid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|local| local.events.len() >= min_events)
+                    })
+                    .await
+            }
+            MetaResponse::Model(m) => {
+                let slug = m.slug.clone();
+                self.meta
+                    .wait_for_local_state(timeout, move |r| {
+                        r.get_model_by_slug(&slug).ok().flatten().is_some()
+                    })
+                    .await
+            }
+            MetaResponse::RevocationEpoch(ep) => {
+                let target = *ep;
+                self.meta
+                    .wait_for_local_state(timeout, move |r| {
+                        r.rev_epoch().ok().is_some_and(|cur| cur >= target)
+                    })
+                    .await
+            }
+            MetaResponse::Ack
+            | MetaResponse::TokenConsumed { .. }
+            | MetaResponse::TokenRejected { .. }
+            | MetaResponse::Error(_) => true,
+        };
+        if visible {
+            Ok(())
+        } else {
+            Err(format!(
+                "forwarded metadata write committed on leader did not apply locally within {}ms",
+                timeout.as_millis()
+            ))
+        }
+    }
+
+    async fn resolve_workspace_with_wait(
+        &self,
+        ws_id: WorkspaceId,
+        timeout: Duration,
+    ) -> Result<WorkspaceRecord, String> {
+        if let Some(ws) = self
+            .meta
+            .reader()
+            .get_workspace(ws_id)
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(ws);
+        }
+        let is_leader = self.meta.current_leader() == Some(self.cfg.node_id);
+        if !is_leader {
+            let _ = self
+                .meta
+                .wait_for_local_state(timeout, move |r| {
+                    r.get_workspace(ws_id).ok().flatten().is_some()
+                })
+                .await;
+        }
+        self.meta
+            .reader()
+            .get_workspace(ws_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("workspace {ws_id} not found"))
+    }
+
+    /// Execute a Raft write locally if leader, otherwise forward over mTLS to the current leader
+    /// and wait (bounded) for local Raft state-machine application before returning.
     async fn write_or_forward(&self, cmd: MetaCommand) -> Result<MetaResponse, String> {
         match self.meta.write(cmd.clone()).await {
             Ok(resp) => Ok(resp),
@@ -278,7 +399,12 @@ impl DaemonState {
                     )
                     .await
                 {
-                    Ok(PeerRpcResponse::MetaWriteResult(res)) => res,
+                    Ok(PeerRpcResponse::MetaWriteResult(Ok(resp))) => {
+                        self.wait_for_local_visibility(&resp, READ_AFTER_WRITE_WAIT)
+                            .await?;
+                        Ok(resp)
+                    }
+                    Ok(PeerRpcResponse::MetaWriteResult(Err(e))) => Err(e),
                     Ok(PeerRpcResponse::Error(e)) => Err(e),
                     Ok(other) => Err(format!("unexpected forward reply: {other:?}")),
                     Err(e) => Err(format!("forward to leader failed: {e}")),
@@ -783,11 +909,8 @@ impl DaemonState {
 
             let (workdir, ws_opt) = if let Some(ws_id) = req.workspace_id {
                 let ws = self
-                    .meta
-                    .reader()
-                    .get_workspace(ws_id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("workspace {ws_id} not found"))?;
+                    .resolve_workspace_with_wait(ws_id, READ_AFTER_WRITE_WAIT)
+                    .await?;
                 let dir = self.ws.live_dir(ws.tenant_id, ws.id);
                 (dir, Some(ws))
             } else {

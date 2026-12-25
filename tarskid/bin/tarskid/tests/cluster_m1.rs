@@ -1674,3 +1674,160 @@ async fn two_node_guest_supervisor_backend_registration_dispatch_host_lock_and_t
     d2.shutdown().await.unwrap();
     d1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn learner_ws_create_snapshot_fork_and_exec_read_after_write_visibility() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let seed_dir = tempfile::tempdir().unwrap();
+    std::fs::write(seed_dir.path().join("source.txt"), b"pinned-source-v1\n").unwrap();
+
+    let addr1 = reserve_free_udp_addr();
+    let addr2 = reserve_free_udp_addr();
+
+    init_cluster(dir1.path(), "raft-leader", &addr1, NodeRole::Worker).unwrap();
+    let d1 = DaemonHandle::start(dir1.path(), None).await.unwrap();
+    assert_eq!(
+        d1.meta().wait_for_leader(Duration::from_secs(5)).await,
+        Some(d1.node_id())
+    );
+
+    let tok = match d1
+        .local_call(LocalRequest::MintJoinToken {
+            role: RaftRole::Learner,
+            ttl_secs: 300,
+        })
+        .await
+    {
+        LocalResponse::JoinToken { token, .. } => token,
+        other => panic!("expected JoinToken, got {other:?}"),
+    };
+    join_cluster(dir2.path(), "ci-learner", &addr2, &tok, NodeRole::Worker)
+        .await
+        .unwrap();
+    let d2 = DaemonHandle::start(dir2.path(), None).await.unwrap();
+    assert_eq!(
+        d2.meta().wait_for_leader(Duration::from_secs(5)).await,
+        Some(d1.node_id())
+    );
+    assert!(
+        wait_until(Duration::from_secs(8), || async {
+            matches!(
+                d2.local_call(LocalRequest::Status).await,
+                LocalResponse::Status(s) if s.learners.len() == 1 && s.telemetry.len() == 2
+            )
+        })
+        .await,
+        "learner must replicate membership and live telemetry"
+    );
+
+    // 1. CreateTenant on learner -> immediately visible on learner with zero sleep!
+    let tenant = match d2
+        .local_call(LocalRequest::CreateTenant {
+            name: "learner-raw".into(),
+            quota_vram_mib: 12288,
+            quota_storage_gib: 100,
+            priority_weight: 10,
+        })
+        .await
+    {
+        LocalResponse::Tenant(t) => t,
+        other => panic!("expected Tenant from learner, got {other:?}"),
+    };
+    match d2.local_call(LocalRequest::ListTenants).await {
+        LocalResponse::Tenants(list) => assert!(list.iter().any(|t| t.id == tenant.id)),
+        other => panic!("expected immediate tenant visibility on learner, got {other:?}"),
+    }
+
+    // 2. WsCreate (with from_dir -> UpsertWorkspace + RecordSnapshot) on learner -> immediate reads!
+    let base_ws = match d2
+        .local_call(LocalRequest::WsCreate {
+            tenant_id: tenant.id,
+            name: "base-repo".into(),
+            from_dir: Some(seed_dir.path().display().to_string()),
+        })
+        .await
+    {
+        LocalResponse::Workspace(w) => w,
+        other => panic!("expected Workspace from learner WsCreate, got {other:?}"),
+    };
+    assert!(base_ws.head_snap_id.is_some());
+    assert!(matches!(
+        d2.local_call(LocalRequest::WsPath { ws_id: base_ws.id })
+            .await,
+        LocalResponse::WorkspacePath(_)
+    ));
+
+    // 3. WsSnapshot on learner -> immediately reflected in WsListSnapshots!
+    let snap2 = match d2
+        .local_call(LocalRequest::WsSnapshot {
+            ws_id: base_ws.id,
+            label: "ci-base".into(),
+        })
+        .await
+    {
+        LocalResponse::WorkspaceSnap(s) => s,
+        other => panic!("expected WorkspaceSnap from learner, got {other:?}"),
+    };
+    match d2
+        .local_call(LocalRequest::WsListSnapshots { ws_id: base_ws.id })
+        .await
+    {
+        LocalResponse::WorkspaceSnaps(snaps) => {
+            assert!(
+                snaps.iter().any(|s| s.snap_id == snap2.snap_id),
+                "snapshot must be immediately visible on learner after WsSnapshot"
+            );
+        }
+        other => panic!("expected WorkspaceSnaps, got {other:?}"),
+    }
+
+    // 4. Rapid consecutive WsFork -> immediate ExecRun on learner (exact canary CI race path)!
+    for i in 0..5 {
+        let forked = match d2
+            .local_call(LocalRequest::WsFork {
+                ws_id: base_ws.id,
+                snap_id: None,
+                new_name: format!("fork-{i}"),
+            })
+            .await
+        {
+            LocalResponse::Workspace(w) => w,
+            other => panic!("expected forked Workspace #{i}, got {other:?}"),
+        };
+        let res = match d2
+            .local_call(LocalRequest::ExecRun {
+                req: Box::new(tarski_proto::ExecRequest {
+                    contract_version: tarski_proto::EXEC_CONTRACT_VERSION,
+                    tenant_id: tenant.id,
+                    job_id: None,
+                    attempt: None,
+                    workspace_id: Some(forked.id),
+                    command: vec!["/bin/sh".into(), "-c".into(), "cat source.txt".into()],
+                    sandbox: SandboxTier::TierA,
+                    priority: PriorityClass::P1ForegroundAgent,
+                    resources: None,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    egress_allow: Vec::new(),
+                    timeout_secs: 15,
+                    memory_max_mib: 256,
+                    env: Vec::new(),
+                }),
+                target_node: Some(d2.node_id()),
+            })
+            .await
+        {
+            LocalResponse::ExecCompleted(r) => *r,
+            other => panic!(
+                "immediate ExecRun after WsFork #{i} on learner must not race with Raft apply, got {other:?}"
+            ),
+        };
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert!(res.stdout.contains("pinned-source-v1"));
+        assert!(res.output_snap_id.is_some());
+    }
+
+    d2.shutdown().await.unwrap();
+    d1.shutdown().await.unwrap();
+}

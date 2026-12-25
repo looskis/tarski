@@ -128,6 +128,33 @@ impl MetaEngine {
         self.raft.metrics().borrow_watched().current_leader
     }
 
+    /// Wait (event-driven on OpenRaft's metrics watch channel, bounded by `timeout`) until a
+    /// local state-machine predicate becomes true (used for follower/learner read-after-write
+    /// visibility after forwarded writes or cross-node RPCs).
+    pub async fn wait_for_local_state<F>(&self, timeout: Duration, mut pred: F) -> bool
+    where
+        F: FnMut(&MetaReader) -> bool,
+    {
+        if pred(&self.reader) {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut rx = self.raft.metrics();
+        loop {
+            if pred(&self.reader) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return pred(&self.reader);
+            }
+            // Wait for the next Raft metrics/apply update (capped at 25 ms so a racing apply
+            // between `pred()` and `changed()` can never stall until `deadline`).
+            let step = remaining.min(Duration::from_millis(25));
+            let _ = tokio::time::timeout(step, rx.changed()).await;
+        }
+    }
+
     /// Submit a durable state-machine command on the Raft leader.
     pub async fn write(&self, cmd: MetaCommand) -> Result<MetaResponse, MetaError> {
         match self.raft.client_write(cmd).await {
