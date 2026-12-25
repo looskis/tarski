@@ -1,18 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tarski_ci::{
-    CiJobOutcome, CiJobSpec, CiPipelineSpec, CiRunReport, format_report, load_pipeline,
-    plan_wave_placement, resolve_dag_waves,
+    CiJobOutcome, CiJobSpec, CiPipelineSpec, CiRunReport, CommitOutcome, ContinuousRunEngine,
+    ScheduledDispatch, TaskLifecycleState, format_report, load_pipeline, resolve_dag_waves,
 };
 use tarski_proto::{
-    ExecRequest, JobChannel, LocalRequest, LocalResponse, NodeScheduleSnapshot, TenantId,
-    WorkspaceId, now_unix_ms,
+    ArtifactManifest, EXEC_CONTRACT_VERSION, ExecRequest, FailureClass, JobChannel, LocalRequest,
+    LocalResponse, NodeScheduleSnapshot, TenantId, WorkspaceId, now_unix_ms,
 };
+use tarski_ws::ArtifactRegistry;
 use tokio::task::JoinSet;
 
 use crate::call_daemon;
+
+type JobExecOutput = (CiJobOutcome, Vec<ArtifactManifest>, Option<FailureClass>);
 
 #[derive(Debug, Clone)]
 pub struct CiRunOptions {
@@ -22,6 +25,8 @@ pub struct CiRunOptions {
     pub record_ledger: bool,
     pub show_output: bool,
     pub report_json: Option<PathBuf>,
+    pub checkpoint_path: Option<PathBuf>,
+    pub recover_from: Option<PathBuf>,
     pub emit_json: bool,
 }
 
@@ -54,10 +59,6 @@ async fn ensure_tenant(socket: &Path, name: &str) -> Result<TenantId, String> {
 }
 
 pub async fn run_ci_pipeline(socket: &Path, opts: CiRunOptions) -> Result<(), String> {
-    let pipeline: CiPipelineSpec =
-        load_pipeline(&opts.pipeline_path).map_err(|e| format!("failed to load pipeline: {e}"))?;
-    let waves = resolve_dag_waves(&pipeline.jobs).map_err(|e| e.to_string())?;
-
     let started = Instant::now();
     let status = match call_daemon(socket, LocalRequest::Status).await? {
         LocalResponse::Status(s) => s,
@@ -68,7 +69,34 @@ pub async fn run_ci_pipeline(socket: &Path, opts: CiRunOptions) -> Result<(), St
     let local_node_name = status.node_name;
     let cluster_id = status.cluster_id;
 
-    let tenant_id = ensure_tenant(socket, &pipeline.tenant).await?;
+    let (mut engine, pipeline, tenant_id) = if let Some(ref ckpt) = opts.recover_from {
+        let (eng, _recovered) = ContinuousRunEngine::recover_from_checkpoint(ckpt, now_unix_ms())
+            .map_err(|e| format!("failed to recover checkpoint: {e}"))?;
+        let pipe = eng.state().pipeline.clone();
+        let tid = eng.state().tenant_id;
+        (eng, pipe, tid)
+    } else {
+        let pipe: CiPipelineSpec = load_pipeline(&opts.pipeline_path)
+            .map_err(|e| format!("failed to load pipeline: {e}"))?;
+        let tid = ensure_tenant(socket, &pipe.tenant).await?;
+        let run_id = format!("ci-{}-{}", pipe.name, now_unix_ms());
+        let eng = ContinuousRunEngine::new(run_id, pipe.clone(), tid, local_node_id, now_unix_ms())
+            .map_err(|e| e.to_string())?;
+        (eng, pipe, tid)
+    };
+
+    // Keep topological depth solely for the `wave` column in CiRunReport (never as a barrier!).
+    let waves = resolve_dag_waves(&pipeline.jobs).map_err(|e| e.to_string())?;
+    let mut wave_by_id: HashMap<String, usize> = HashMap::new();
+    let mut order_by_id: HashMap<String, usize> = HashMap::new();
+    for (idx, job) in pipeline.jobs.iter().enumerate() {
+        order_by_id.insert(job.id.clone(), idx);
+    }
+    for (w_idx, wave) in waves.iter().enumerate() {
+        for job in wave {
+            wave_by_id.insert(job.id.clone(), w_idx + 1);
+        }
+    }
 
     let ledger_job_id = if opts.record_ledger {
         match call_daemon(
@@ -77,7 +105,7 @@ pub async fn run_ci_pipeline(socket: &Path, opts: CiRunOptions) -> Result<(), St
                 tenant_id,
                 title: format!("CI: {}", pipeline.name),
                 prompt: format!(
-                    "Distributed CI run ({} jobs) via native Rust `tarski ci run`",
+                    "Continuous distributed CI run ({} jobs) via native Rust `tarski ci run`",
                     pipeline.jobs.len()
                 ),
                 channel: JobChannel::Cli,
@@ -146,55 +174,57 @@ pub async fn run_ci_pipeline(socket: &Path, opts: CiRunOptions) -> Result<(), St
         ws_snap_bytes = snap.total_bytes;
     }
 
-    let mut all_results: Vec<CiJobOutcome> = Vec::new();
-    let mut failed_jobs: HashSet<String> = HashSet::new();
+    // Seed artifact locality registry with any previously committed outputs on recovery.
+    let artifacts = ArtifactRegistry::new();
+    for task in engine.state().tasks.values() {
+        for m in task.accepted_outputs.values() {
+            artifacts.register_manifest(m.clone());
+        }
+    }
 
-    for (idx, wave) in waves.iter().enumerate() {
-        let wave_num = idx + 1;
+    let mut outcomes_by_id: HashMap<String, CiJobOutcome> = HashMap::new();
+    let mut join_set: JoinSet<(ScheduledDispatch, Result<JobExecOutput, String>)> = JoinSet::new();
+
+    // Event-driven continuous scheduling loop: as soon as task A commits, dependent task C is
+    // immediately dispatched without waiting for unrelated task B to finish.
+    while !engine.is_complete() {
         let nodes: Vec<NodeScheduleSnapshot> =
             match call_daemon(socket, LocalRequest::SchedStatus).await? {
                 LocalResponse::SchedSnapshot(s) => s,
                 LocalResponse::Error(e) => return Err(e),
                 other => return Err(format!("unexpected sched response: {other:?}")),
             };
-        let placements = plan_wave_placement(wave, &nodes).map_err(|e| e.to_string())?;
+        let node_by_id: HashMap<_, _> = nodes.iter().map(|n| (n.node_id, n.clone())).collect();
 
-        let mut join_set: JoinSet<Result<(usize, CiJobOutcome), String>> = JoinSet::new();
-        for (order_idx, job) in wave.iter().cloned().enumerate() {
-            let dep_failed = job.needs.iter().any(|d| failed_jobs.contains(d));
-            if dep_failed {
-                let outcome = CiJobOutcome {
-                    id: job.id,
-                    wave: wave_num,
-                    status: "skipped".into(),
-                    node_name: "-".into(),
-                    node_id: None,
-                    storm_state: None,
-                    workspace_id: None,
-                    fork_ms: 0,
-                    sync: None,
-                    sandbox_used: String::new(),
-                    exit_code: -1,
-                    timed_out: false,
-                    elapsed_ms: 0,
-                    wall_ms: 0,
-                    output_snap_id: None,
-                    stdout: String::new(),
-                    stderr: "dependency failed".into(),
-                };
-                join_set.spawn(async move { Ok((order_idx, outcome)) });
+        let dispatches = engine.plan_ready_dispatches(&nodes, &[], &artifacts, 150);
+        for dispatch in dispatches {
+            let Some(task) = engine.state().tasks.get(&dispatch.task_id) else {
                 continue;
+            };
+            let job = task.spec.clone();
+            let lease_ms = job.timeout_secs.saturating_add(30).saturating_mul(1000);
+            let now = now_unix_ms();
+            let res_id = format!("res-{}", dispatch.attempt.attempt_id);
+            engine
+                .mark_reserved(&dispatch, res_id, now.saturating_add(lease_ms), now)
+                .map_err(|e| e.to_string())?;
+            let _ = engine.mark_attempt_phase(&dispatch.attempt, TaskLifecycleState::Executing);
+
+            if let Some(ref ckpt) = opts.checkpoint_path {
+                engine
+                    .save_checkpoint(ckpt)
+                    .map_err(|e| format!("checkpoint save failed: {e}"))?;
             }
 
-            let target = placements[&job.id].clone();
+            let target = node_by_id[&dispatch.node_id].clone();
             let socket_owned = socket.to_path_buf();
             let pipeline_name = pipeline.name.clone();
             let isolate_forks = pipeline.isolate_forks;
-            let default_priority = pipeline.priority;
-            let default_sandbox = pipeline.sandbox;
+            let wave_num = *wave_by_id.get(&job.id).unwrap_or(&1);
+            let dispatch_clone = dispatch.clone();
 
             join_set.spawn(async move {
-                let outcome = execute_ci_job(
+                let res = execute_ci_job(
                     &socket_owned,
                     &pipeline_name,
                     tenant_id,
@@ -202,35 +232,155 @@ pub async fn run_ci_pipeline(socket: &Path, opts: CiRunOptions) -> Result<(), St
                     local_node_id,
                     base_ws_id,
                     isolate_forks,
-                    default_priority,
-                    default_sandbox,
                     wave_num,
                     job,
+                    dispatch_clone.clone(),
                     target,
                 )
-                .await?;
-                Ok((order_idx, outcome))
+                .await;
+                (dispatch_clone, res)
             });
         }
 
-        let mut wave_outcomes: HashMap<usize, CiJobOutcome> = HashMap::new();
-        while let Some(res) = join_set.join_next().await {
-            let (order_idx, outcome) = res.map_err(|e| format!("task join error: {e}"))??;
-            if outcome.status != "passed" {
-                failed_jobs.insert(outcome.id.clone());
+        if join_set.is_empty() {
+            let ready = engine.ready_queue();
+            if !ready.is_empty() {
+                let summary: Vec<String> = nodes
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "{}({:?}, excl={:?})",
+                            n.node_name, n.readiness, n.exclusion_reason
+                        )
+                    })
+                    .collect();
+                return Err(format!(
+                    "no eligible cluster node for ready task(s) [{}]; cluster inventory: {}",
+                    ready.join(", "),
+                    summary.join("; ")
+                ));
             }
-            wave_outcomes.insert(order_idx, outcome);
+            break;
         }
-        for order_idx in 0..wave.len() {
-            if let Some(o) = wave_outcomes.remove(&order_idx) {
-                all_results.push(o);
+
+        if let Some(joined) = join_set.join_next().await {
+            let (dispatch, exec_res) = joined.map_err(|e| format!("task join error: {e}"))?;
+            let wave_num = *wave_by_id.get(&dispatch.task_id).unwrap_or(&1);
+
+            match exec_res {
+                Ok((outcome, committed_outputs, failure_class)) => {
+                    for m in &committed_outputs {
+                        artifacts.register_manifest(m.clone());
+                    }
+                    let commit = engine.commit_attempt(
+                        &dispatch.attempt,
+                        outcome.exit_code,
+                        committed_outputs,
+                        failure_class,
+                        now_unix_ms(),
+                    );
+                    if !matches!(commit, CommitOutcome::RequeuedForRetry { .. }) {
+                        outcomes_by_id.insert(dispatch.task_id.clone(), outcome);
+                    }
+                }
+                Err(err_msg) => {
+                    let commit = engine.commit_attempt(
+                        &dispatch.attempt,
+                        -1,
+                        Vec::new(),
+                        Some(FailureClass::Infrastructure),
+                        now_unix_ms(),
+                    );
+                    if !matches!(commit, CommitOutcome::RequeuedForRetry { .. }) {
+                        outcomes_by_id.insert(
+                            dispatch.task_id.clone(),
+                            CiJobOutcome {
+                                id: dispatch.task_id.clone(),
+                                wave: wave_num,
+                                status: "failed".into(),
+                                node_name: dispatch.node_name.clone(),
+                                node_id: Some(dispatch.node_id),
+                                storm_state: None,
+                                workspace_id: None,
+                                fork_ms: 0,
+                                sync: None,
+                                sandbox_used: String::new(),
+                                exit_code: -1,
+                                timed_out: false,
+                                elapsed_ms: 0,
+                                wall_ms: 0,
+                                output_snap_id: None,
+                                stdout: String::new(),
+                                stderr: err_msg,
+                            },
+                        );
+                    }
+                }
+            }
+
+            if let Some(ref ckpt) = opts.checkpoint_path {
+                engine
+                    .save_checkpoint(ckpt)
+                    .map_err(|e| format!("checkpoint save failed: {e}"))?;
             }
         }
     }
 
+    // Populate skipped/cancelled entries for tasks whose upstream dependencies failed.
+    let mut all_results: Vec<CiJobOutcome> = Vec::with_capacity(pipeline.jobs.len());
+    for job in &pipeline.jobs {
+        if let Some(o) = outcomes_by_id.remove(&job.id) {
+            all_results.push(o);
+        } else {
+            let wave_num = *wave_by_id.get(&job.id).unwrap_or(&1);
+            let st = engine
+                .state()
+                .tasks
+                .get(&job.id)
+                .map(|t| t.state)
+                .unwrap_or(TaskLifecycleState::Cancelled);
+            let status_str = match st {
+                TaskLifecycleState::Committed => "passed",
+                TaskLifecycleState::Failed => "failed",
+                _ => "skipped",
+            };
+            all_results.push(CiJobOutcome {
+                id: job.id.clone(),
+                wave: wave_num,
+                status: status_str.into(),
+                node_name: "-".into(),
+                node_id: None,
+                storm_state: None,
+                workspace_id: None,
+                fork_ms: 0,
+                sync: None,
+                sandbox_used: String::new(),
+                exit_code: if status_str == "passed" { 0 } else { -1 },
+                timed_out: false,
+                elapsed_ms: 0,
+                wall_ms: 0,
+                output_snap_id: None,
+                stdout: String::new(),
+                stderr: if status_str == "skipped" {
+                    "dependency failed".into()
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
+
+    all_results.sort_by_key(|o| {
+        (
+            o.wave,
+            *order_by_id.get(&o.id).unwrap_or(&usize::MAX),
+            o.id.clone(),
+        )
+    });
+
     let total_wall_ms = started.elapsed().as_millis() as u64;
     let summed_exec_ms: u64 = all_results.iter().map(|r| r.elapsed_ms).sum();
-    let passed = all_results.iter().all(|r| r.status == "passed");
+    let passed = engine.all_committed();
     let passed_count = all_results.iter().filter(|r| r.status == "passed").count();
 
     if let Some(job_id) = ledger_job_id {
@@ -311,12 +461,11 @@ async fn execute_ci_job(
     local_node_id: tarski_proto::NodeId,
     base_ws_id: Option<WorkspaceId>,
     isolate_forks: bool,
-    default_priority: tarski_proto::PriorityClass,
-    default_sandbox: tarski_proto::SandboxTier,
     wave_num: usize,
     job: CiJobSpec,
+    dispatch: ScheduledDispatch,
     target: NodeScheduleSnapshot,
-) -> Result<CiJobOutcome, String> {
+) -> Result<JobExecOutput, String> {
     let mut job_ws_id = base_ws_id;
     let mut fork_ms = 0u64;
     let mut sync_info = None;
@@ -363,17 +512,23 @@ async fn execute_ci_job(
         }
     }
 
+    let memory_max_mib = dispatch.resources.memory_mib;
     let req = ExecRequest {
+        contract_version: EXEC_CONTRACT_VERSION,
         tenant_id,
         job_id: ledger_job_id,
+        attempt: Some(dispatch.attempt),
         workspace_id: job_ws_id,
         command: job.cmd,
-        sandbox: job.sandbox.unwrap_or(default_sandbox),
-        priority: job.priority.unwrap_or(default_priority),
-        egress_allow: Vec::new(),
+        sandbox: dispatch.sandbox,
+        priority: dispatch.priority,
+        resources: Some(dispatch.resources),
+        inputs: dispatch.inputs,
+        outputs: dispatch.outputs,
+        egress_allow: dispatch.egress_allow,
         timeout_secs: job.timeout_secs,
-        memory_max_mib: job.mem_mib,
-        env: Vec::new(),
+        memory_max_mib,
+        env: dispatch.env,
     };
 
     let te = Instant::now();
@@ -394,8 +549,10 @@ async fn execute_ci_job(
     };
     let wall_ms = te.elapsed().as_millis() as u64;
     let ok = !res.timed_out && res.exit_code == 0;
+    let committed_outputs = res.committed_outputs;
+    let failure_class = res.failure_class;
 
-    Ok(CiJobOutcome {
+    let outcome = CiJobOutcome {
         id: job.id,
         wave: wave_num,
         status: if ok { "passed" } else { "failed" }.into(),
@@ -413,5 +570,7 @@ async fn execute_ci_job(
         output_snap_id: res.output_snap_id,
         stdout: res.stdout,
         stderr: res.stderr,
-    })
+    };
+
+    Ok((outcome, committed_outputs, failure_class))
 }

@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
 tarski-proto.workspace = true

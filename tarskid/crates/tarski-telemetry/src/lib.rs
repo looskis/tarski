@@ -3,7 +3,71 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
+use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tarski_proto::{NodeId, NodeTelemetry, StormState};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use tarski_proto::{NodeReadinessState, NodeReservationSummary, SandboxTier};
+
+static BOOT_ID: OnceLock<String> = OnceLock::new();
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stable per-boot host identity (Linux `/proc/sys/kernel/random/boot_id` or process-boot UUID).
+/// A reboot changes `boot_id`, invalidating prior scheduling promises.
+pub fn local_boot_id() -> &'static str {
+    BOOT_ID
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+            format!(
+                "boot-{}-{}",
+                std::process::id(),
+                tarski_proto::now_unix_ms()
+            )
+        })
+        .as_str()
+}
+
+pub fn next_report_seq() -> u64 {
+    REPORT_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub fn host_cpu_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+}
+
+/// Available filesystem space in MiB for `path` (used to advertise scratch headroom).
+pub fn available_scratch_mib(path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return 0;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+        if rc != 0 {
+            return 0;
+        }
+        let avail_bytes = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
+        (avail_bytes / (1024 * 1024)) as u64
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0
+    }
+}
 
 /// Compute the 4-state physics-aware storm backpressure state (RFC-0001 §6.3).
 pub fn compute_storm_state(
@@ -49,8 +113,12 @@ pub fn collect_local_telemetry(node_id: NodeId) -> NodeTelemetry {
         NodeTelemetry {
             node_id,
             ts_ms: tarski_proto::now_unix_ms(),
+            boot_id: local_boot_id().to_string(),
+            report_seq: next_report_seq(),
+            host_cpus: host_cpu_count(),
             mem_total_mib: 0,
             mem_avail_mib: 0,
+            scratch_avail_mib: available_scratch_mib(Path::new(".")),
             psi_mem_some_avg10: 0.0,
             psi_mem_full_avg10: 0.0,
             vram_limit_pct: None,
@@ -64,6 +132,11 @@ pub fn collect_local_telemetry(node_id: NodeId) -> NodeTelemetry {
             links: Vec::new(),
             storm_state: StormState::Green,
             daemon_rss_kib: current_rss_kib(),
+            readiness: NodeReadinessState::Ready,
+            reservations: NodeReservationSummary::default(),
+            guest_profiles: Vec::new(),
+            sandbox_tiers: vec![SandboxTier::TierA],
+            services: Vec::new(),
         }
     }
 }

@@ -53,11 +53,43 @@ else
   fi
 fi
 
-# Apply optional static /30 IP if configured in /etc/tarski/usb4-<iface>.ip (e.g. 10.42.0.1/30).
-IP_CFG="/etc/tarski/usb4-${IFACE}.ip"
-if [[ -f "${IP_CFG}" ]]; then
+# Apply optional static /30 IP: prefer peer-keyed config (/etc/tarski/usb4-peer-<peer>.ip)
+# so kernel thunderbolt0/thunderbolt1 re-enumeration on reboot or hotplug never swaps subnets,
+# falling back to interface-keyed /etc/tarski/usb4-<iface>.ip.
+DEV_PATH="$(readlink -f "/sys/class/net/${IFACE}/device" 2>/dev/null || true)"
+PEER_NAME=""
+if [[ -n "${DEV_PATH}" && -r "$(dirname "${DEV_PATH}")/device_name" ]]; then
+  PEER_NAME="$(tr -d '[:space:]' < "$(dirname "${DEV_PATH}")/device_name")"
+elif [[ -n "${DEV_PATH}" && -r "${DEV_PATH}/../device_name" ]]; then
+  PEER_NAME="$(tr -d '[:space:]' < "${DEV_PATH}/../device_name")"
+fi
+
+IP_CFG=""
+if [[ -n "${PEER_NAME}" && -f "/etc/tarski/usb4-peer-${PEER_NAME}.ip" ]]; then
+  IP_CFG="/etc/tarski/usb4-peer-${PEER_NAME}.ip"
+elif [[ -f "/etc/tarski/usb4-${IFACE}.ip" ]]; then
+  IP_CFG="/etc/tarski/usb4-${IFACE}.ip"
+fi
+
+if [[ -n "${IP_CFG}" ]]; then
   CIDR="$(tr -d '[:space:]' < "${IP_CFG}")"
   if [[ -n "${CIDR}" ]]; then
+    # Remove any stale auto-IP or previous /30 left over from port re-enumeration.
+    while IFS= read -r existing; do
+      [[ -n "${existing}" && "${existing}" != "${CIDR}" ]] && \
+        ip addr del "${existing}" dev "${IFACE}" 2>/dev/null || true
+    done < <(ip -o -4 addr show dev "${IFACE}" | awk '{print $4}')
     ip addr replace "${CIDR}" dev "${IFACE}" 2>/dev/null || true
   fi
+fi
+
+# Enable IPv4 daisy-chain forwarding & apply persistent static routes if configured.
+if [[ -f /etc/tarski/usb4-routes.conf ]]; then
+  sysctl -q -w net.ipv4.ip_forward=1 net.ipv4.ip_nonlocal_bind=1 \
+    net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 \
+    "net.ipv4.conf.${IFACE}.rp_filter=0" 2>/dev/null || true
+  while IFS=' ' read -r dest via _rest; do
+    [[ -z "${dest}" || "${dest}" == \#* || -z "${via}" ]] && continue
+    ip route replace "${dest}" via "${via}" 2>/dev/null || true
+  done < /etc/tarski/usb4-routes.conf
 fi

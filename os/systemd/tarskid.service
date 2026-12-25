@@ -8,6 +8,11 @@ Type=simple
 Slice=tarski.slice
 Delegate=yes
 ExecCondition=/usr/local/bin/tarski-firstboot
+# Provision and preserve a single root-owned shared host lock inode across stop/start within the
+# same boot (never use RuntimeDirectory= which unlinks /run/tarski on service stop while standalone
+# guests may still hold flock). Parent /run/tarski is 0750 root:wheel so non-root cannot replace
+# the inode; /run/tarski/host_exec.lock is 0660 root:wheel. Also provisioned by tarski-host-lock.conf.
+ExecStartPre=/bin/sh -c 'mkdir -p /run/tarski && chown root:wheel /run/tarski && chmod 0750 /run/tarski && [ -f /run/tarski/host_exec.lock ] || (umask 0117 && : > /run/tarski/host_exec.lock) && chown root:wheel /run/tarski/host_exec.lock && chmod 0660 /run/tarski/host_exec.lock'
 ExecStart=/usr/local/bin/tarskid run --data-dir /var/lib/tarski
 Restart=on-failure
 RestartSec=2
@@ -15,6 +20,7 @@ TimeoutStopSec=15
 LimitNOFILE=65536
 Environment=RUST_LOG=info
 Environment=TARSKI_SOCKET=/var/lib/tarski/tarskid.sock
+Environment=TARSKI_HOST_LOCK_PATH=/run/tarski/host_exec.lock
 
 [Install]
 WantedBy=multi-user.target

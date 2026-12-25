@@ -1,8 +1,10 @@
+pub mod backend;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod microvm;
+pub mod reservation;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,10 +12,17 @@ use std::time::{Duration, Instant};
 
 static EXEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use tarski_proto::{ExecRequest, ExecResult, NodeId, SandboxTier};
+use tarski_proto::{
+    ArchKind, ExecRequest, ExecResult, FailureClass, GuestProfileSpec, NodeId, OsKind, SandboxTier,
+};
 use thiserror::Error;
 
+pub use backend::{BackendFuture, GuestSupervisorBackend};
 pub use microvm::{CloudHypervisorBackend, MicroVmBackend, MicroVmSpec};
+pub use reservation::{
+    ActiveReservationSnapshot, DEFAULT_HOST_LOCK_PATH, HostCapacityConfig, HostLockGuard,
+    HostLockMode, HostReservationTable,
+};
 
 #[derive(Debug, Error)]
 pub enum ExecError {
@@ -51,6 +60,36 @@ impl ExecRunner {
             tiers.push(SandboxTier::TierB);
         }
         tiers
+    }
+
+    /// Advertise guest profiles negotiated on this host based on available sandbox backends.
+    pub fn advertised_profiles(
+        &self,
+        host_cpus: u32,
+        allocatable_mem_mib: u64,
+        scratch_mib: u64,
+    ) -> Vec<GuestProfileSpec> {
+        let os = if cfg!(target_os = "macos") {
+            OsKind::MacOs
+        } else {
+            OsKind::TarskiLinux
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            ArchKind::Aarch64
+        } else {
+            ArchKind::X86_64
+        };
+        let mut profiles = Vec::new();
+        if CloudHypervisorBackend::default().is_available() {
+            profiles.push(GuestProfileSpec::cloud_hypervisor_default(
+                host_cpus,
+                allocatable_mem_mib,
+                scratch_mib,
+                os,
+                arch,
+            ));
+        }
+        profiles
     }
 
     /// Execute `req` inside the requested sandbox tier rooted at `workdir`.
@@ -97,6 +136,14 @@ impl ExecRunner {
         let _ = std::fs::remove_dir_all(&job_tmp);
         let (sandbox_used, exit_code, stdout, stderr, timed_out) = outcome?;
 
+        let failure_class = if timed_out {
+            Some(FailureClass::Timeout)
+        } else if exit_code != 0 {
+            Some(FailureClass::TaskFailed)
+        } else {
+            None
+        };
+
         Ok(ExecResult {
             executed_on: self.node_id,
             sandbox_used,
@@ -106,6 +153,8 @@ impl ExecRunner {
             elapsed_ms: start.elapsed().as_millis() as u64,
             timed_out,
             output_snap_id: None,
+            committed_outputs: Vec::new(),
+            failure_class,
         })
     }
 }
@@ -202,8 +251,10 @@ mod tests {
 
         // 1. Writing inside workspace succeeds cleanly.
         let ok_req = ExecRequest {
+            contract_version: tarski_proto::EXEC_CONTRACT_VERSION,
             tenant_id: TenantId::new(),
             job_id: None,
+            attempt: None,
             workspace_id: None,
             command: vec![
                 "/bin/sh".into(),
@@ -215,6 +266,9 @@ mod tests {
             egress_allow: Vec::new(),
             timeout_secs: 10,
             memory_max_mib: 512,
+            resources: None,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             env: Vec::new(),
         };
         let res = runner.run(&ok_req, &ws).await.unwrap();

@@ -11,7 +11,10 @@ use tarski_auth::ca::{
 use tarski_auth::token::hash_join_token;
 use tarski_auth::{ClusterCa, NodeIdentity, generate_join_token, parse_join_token};
 use tarski_cas::{CasBulkClient, CasBulkServer, CasError, CasStore};
-use tarski_exec::{ExecError, ExecRunner};
+use tarski_exec::{
+    ActiveReservationSnapshot, DEFAULT_HOST_LOCK_PATH, ExecError, ExecRunner,
+    GuestSupervisorBackend, HostCapacityConfig, HostReservationTable,
+};
 use tarski_infer::{InferenceManager, OpenAiGateway};
 use tarski_meta::{MetaEngine, MetaError};
 use tarski_net::{
@@ -19,17 +22,21 @@ use tarski_net::{
     enroll_with_leader, plan_usb4_fabric,
 };
 use tarski_proto::{
-    BlobManifest, CasBlobInfo, CasPullResult, ClusterId, ClusterStatus, Digest, EnrollRequest,
-    EnrollResponse, EnrollmentTokenRecord, ExecRequest, ExecResult, InferReply, InferRequest,
-    JobEventKind, JobId, JobStatus, LocalRequest, LocalResponse, MetaCommand, MetaResponse,
-    ModelRecord, NodeId, NodeProfile, NodeRole, NodeTelemetry, OsKind, PeerRpcRequest,
-    PeerRpcResponse, RaftNodeInfo, RaftRole, SnapId, TenantId, TenantRecord, WorkspaceId,
+    ArtifactAcl, AttemptIdentity, BlobManifest, CasBlobInfo, CasPullResult, ClusterId,
+    ClusterStatus, Digest, EXEC_CONTRACT_VERSION, EnrollRequest, EnrollResponse,
+    EnrollmentTokenRecord, ExecRequest, ExecResult, FailureClass, GuestProfileSpec, InferReply,
+    InferRequest, InputBinding, JobEventKind, JobId, JobStatus, LocalRequest, LocalResponse,
+    MetaCommand, MetaResponse, ModelRecord, NodeId, NodeProfile, NodeRole, NodeTelemetry, OsKind,
+    PeerRpcRequest, PeerRpcResponse, RaftNodeInfo, RaftRole, ReservationOffer,
+    ResourceRequirements, SandboxTier, SnapId, TenantId, TenantRecord, WorkspaceId,
     WorkspaceManifest, WorkspaceMergeResult, WorkspaceRecord, WorkspaceSnapRecord,
     WorkspaceSyncResult, WsApplySyncRequest, now_unix_ms, read_frame, write_frame,
 };
-use tarski_sched::StormScheduler;
-use tarski_telemetry::{collect_local_telemetry, current_rss_kib};
-use tarski_ws::{WorkspaceEngine, WorkspaceError, diff_manifests, find_lca_snapshot};
+use tarski_sched::{HeartbeatOutcome, StormScheduler};
+use tarski_telemetry::{collect_local_telemetry, current_rss_kib, local_boot_id};
+use tarski_ws::{
+    ArtifactRegistry, WorkspaceEngine, WorkspaceError, diff_manifests, find_lca_snapshot,
+};
 use thiserror::Error;
 use tokio::net::UnixListener;
 use tokio::sync::{RwLock, watch};
@@ -156,6 +163,71 @@ pub async fn join_cluster(
     Ok(cfg)
 }
 
+/// Startup options for `DaemonHandle::start_with_options`, including the opt-in in-process
+/// `GuestSupervisorBackend` registration seam and shared host lock path override.
+#[derive(Default)]
+pub struct DaemonOptions {
+    pub listen_override: Option<String>,
+    pub host_lock_path: Option<PathBuf>,
+    pub guest_backends: Vec<Arc<dyn GuestSupervisorBackend>>,
+}
+
+fn resolve_host_lock_path(data_dir: &Path, explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Ok(env_path) = std::env::var("TARSKI_HOST_LOCK_PATH")
+        && !env_path.trim().is_empty()
+    {
+        return PathBuf::from(env_path.trim());
+    }
+    if data_dir == Path::new("/var/lib/tarski") || Path::new("/run/tarski").exists() {
+        return PathBuf::from(DEFAULT_HOST_LOCK_PATH);
+    }
+    data_dir.join("host_exec.lock")
+}
+
+fn collect_capabilities(
+    exec: &ExecRunner,
+    backends: &[Arc<dyn GuestSupervisorBackend>],
+    host_cpus: u32,
+    avail_mem_mib: u64,
+    avail_scratch_mib: u64,
+) -> (Vec<SandboxTier>, Vec<GuestProfileSpec>, Vec<String>) {
+    let mut profiles: Vec<GuestProfileSpec> = Vec::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
+    for backend in backends {
+        for p in backend.advertised_profiles() {
+            if seen_names.insert(p.name.clone()) {
+                profiles.push(p);
+            }
+        }
+    }
+    for p in exec.advertised_profiles(host_cpus, avail_mem_mib, avail_scratch_mib) {
+        if seen_names.insert(p.name.clone()) {
+            profiles.push(p);
+        }
+    }
+
+    let mut tiers = exec.supported_tiers();
+    if profiles
+        .iter()
+        .any(|p| p.sandbox_tier == SandboxTier::TierB)
+        && !tiers.contains(&SandboxTier::TierB)
+    {
+        tiers.push(SandboxTier::TierB);
+    }
+
+    let mut services_set: BTreeSet<String> = BTreeSet::new();
+    for p in &profiles {
+        for s in &p.supported_services {
+            services_set.insert(s.clone());
+        }
+    }
+    (tiers, profiles, services_set.into_iter().collect())
+}
+
 struct DaemonState {
     data_dir: PathBuf,
     cfg: NodeConfig,
@@ -167,7 +239,10 @@ struct DaemonState {
     cas: CasStore,
     cas_client: CasBulkClient,
     ws: WorkspaceEngine,
+    artifacts: Arc<ArtifactRegistry>,
     sched: StormScheduler,
+    host_reservations: Arc<HostReservationTable>,
+    guest_backends: RwLock<Vec<Arc<dyn GuestSupervisorBackend>>>,
     infer: InferenceManager,
     exec: ExecRunner,
     telemetry: RwLock<HashMap<NodeId, NodeTelemetry>>,
@@ -273,11 +348,29 @@ impl DaemonState {
     /// Collect local physics telemetry and gossip it to peers over `tarski-ctrl/1` (never Raft).
     async fn refresh_and_gossip_telemetry(&self) {
         let nid = self.cfg.node_id;
-        let sample = match tokio::task::spawn_blocking(move || collect_local_telemetry(nid)).await {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+        let mut sample =
+            match tokio::task::spawn_blocking(move || collect_local_telemetry(nid)).await {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+        let backends = self.guest_backends.read().await.clone();
+        let (tiers, profiles, services) = collect_capabilities(
+            &self.exec,
+            &backends,
+            sample.host_cpus,
+            sample.mem_avail_mib,
+            sample.scratch_avail_mib,
+        );
+        self.host_reservations.update_profiles(profiles.clone());
+        self.host_reservations.reap_expired(now_unix_ms());
+        self.sched
+            .sync_external_reservations(&self.host_reservations.summary());
+        sample.sandbox_tiers = tiers;
+        sample.guest_profiles = profiles;
+        sample.services = services;
         self.sched.on_local_telemetry(&sample);
+        sample.reservations = self.sched.local_reservation_summary();
+        let _ = self.sched.record_telemetry(sample.clone(), Instant::now());
         self.telemetry.write().await.insert(nid, sample.clone());
 
         for peer in self.all_peer_nodes() {
@@ -363,7 +456,21 @@ impl DaemonState {
                 PeerRpcResponse::MetaWriteResult(res)
             }
             PeerRpcRequest::TelemetryGossip(sample) => {
-                self.telemetry.write().await.insert(sample.node_id, *sample);
+                let nid = sample.node_id;
+                let boot_id = sample.boot_id.clone();
+                let outcome = self
+                    .sched
+                    .record_telemetry((*sample).clone(), Instant::now());
+                if outcome == HeartbeatOutcome::RebootDetected {
+                    warn!(
+                        node = %nid.short(),
+                        boot_id = %boot_id,
+                        "peer reboot detected via boot_id change"
+                    );
+                }
+                if outcome != HeartbeatOutcome::IgnoredOutOfOrder {
+                    self.telemetry.write().await.insert(nid, *sample);
+                }
                 PeerRpcResponse::Ack
             }
             PeerRpcRequest::CasStatDigests { digests } => {
@@ -443,6 +550,23 @@ impl DaemonState {
                     Err(e) => PeerRpcResponse::Error(e.to_string()),
                 }
             }
+            PeerRpcRequest::ArtifactGetManifest {
+                artifact_digest,
+                tenant_id,
+                run_id,
+                consumer_task_id,
+            } => match self.artifacts.authorize_and_get(
+                artifact_digest,
+                tenant_id,
+                &run_id,
+                &consumer_task_id,
+            ) {
+                Ok((manifest, _holders)) => PeerRpcResponse::ArtifactManifest {
+                    manifest: Box::new(manifest),
+                    cas_addr: self.cas_addr.to_string(),
+                },
+                Err(e) => PeerRpcResponse::Error(e.to_string()),
+            },
             PeerRpcRequest::RemoteExec(req) => match self.execute_locally(&req).await {
                 Ok(res) => PeerRpcResponse::ExecCompleted(Box::new(res)),
                 Err(e) => PeerRpcResponse::Error(e),
@@ -454,43 +578,379 @@ impl DaemonState {
         }
     }
 
+    async fn stage_input_binding(
+        &self,
+        binding: &InputBinding,
+        tenant_id: TenantId,
+        run_id: &str,
+        consumer_task_id: &str,
+        workdir: &Path,
+    ) -> Result<(), String> {
+        let (manifest, peer_source) = match self.artifacts.authorize_and_get(
+            binding.artifact_digest,
+            tenant_id,
+            run_id,
+            consumer_task_id,
+        ) {
+            Ok((m, _holders)) => (m, None),
+            Err(_) => {
+                // Fetch authorized manifest from peers (digest knowledge alone never authorizes!).
+                let mut found = None;
+                let mut last_err =
+                    format!("artifact {} not found on any peer", binding.artifact_digest);
+                for peer in self.all_peer_nodes() {
+                    match self
+                        .mesh
+                        .call_peer(
+                            peer.node_id,
+                            &peer.ctrl_addr,
+                            PeerRpcRequest::ArtifactGetManifest {
+                                artifact_digest: binding.artifact_digest,
+                                tenant_id,
+                                run_id: run_id.to_string(),
+                                consumer_task_id: consumer_task_id.to_string(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(PeerRpcResponse::ArtifactManifest { manifest, cas_addr }) => {
+                            self.artifacts.register_manifest((*manifest).clone());
+                            found = Some((*manifest, Some((peer.node_id, cas_addr))));
+                            break;
+                        }
+                        Ok(PeerRpcResponse::Error(e)) => {
+                            last_err = e;
+                        }
+                        _ => {}
+                    }
+                }
+                found.ok_or(last_err)?
+            }
+        };
+
+        // Ensure all required chunks are present and BLAKE3-verified in local CAS.
+        let missing_chunks: Vec<Digest> = manifest
+            .files
+            .iter()
+            .flat_map(|f| f.chunks.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|d| !self.cas.has_chunk(*d))
+            .collect();
+
+        if !missing_chunks.is_empty() {
+            if let Some((peer_id, peer_cas_addr)) = peer_source {
+                self.cas_client
+                    .pull_chunks(&self.cas, peer_id, &peer_cas_addr, &missing_chunks)
+                    .await
+                    .map_err(|e| {
+                        format!("artifact chunk pull from {} failed: {e}", peer_id.short())
+                    })?;
+            } else {
+                let mut pulled = false;
+                for peer in self.all_peer_nodes() {
+                    if let Ok(PeerRpcResponse::CasHaveDigests { present, cas_addr }) = self
+                        .mesh
+                        .call_peer(
+                            peer.node_id,
+                            &peer.ctrl_addr,
+                            PeerRpcRequest::CasStatDigests {
+                                digests: missing_chunks.clone(),
+                            },
+                        )
+                        .await
+                        && !present.is_empty()
+                    {
+                        self.cas_client
+                            .pull_chunks(&self.cas, peer.node_id, &cas_addr, &present)
+                            .await
+                            .map_err(|e| format!("artifact chunk pull failed: {e}"))?;
+                        if missing_chunks.iter().all(|d| self.cas.has_chunk(*d)) {
+                            pulled = true;
+                            break;
+                        }
+                    }
+                }
+                if !pulled && missing_chunks.iter().any(|d| !self.cas.has_chunk(*d)) {
+                    return Err(format!(
+                        "missing chunks for input artifact '{}' ({})",
+                        binding.name, binding.artifact_digest
+                    ));
+                }
+            }
+        }
+
+        let artifacts = self.artifacts.clone();
+        let cas = self.cas.clone();
+        let binding_owned = binding.clone();
+        let run_owned = run_id.to_string();
+        let task_owned = consumer_task_id.to_string();
+        let workdir_owned = workdir.to_path_buf();
+        let local_node = self.cfg.node_id;
+        tokio::task::spawn_blocking(move || {
+            artifacts.pull_and_materialize_input(
+                &binding_owned,
+                tenant_id,
+                &run_owned,
+                &task_owned,
+                &workdir_owned,
+                local_node,
+                &cas,
+                |_peer, digest| Err(format!("chunk {digest} not cached locally after pull")),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn find_guest_backend_for_profile(
+        &self,
+        profile: &GuestProfileSpec,
+    ) -> Option<Arc<dyn GuestSupervisorBackend>> {
+        let backends = self.guest_backends.read().await;
+        backends
+            .iter()
+            .find(|b| {
+                b.advertised_profiles()
+                    .iter()
+                    .any(|p| p.name == profile.name && p.sandbox_tier == profile.sandbox_tier)
+            })
+            .cloned()
+    }
+
     async fn execute_locally(&self, req: &ExecRequest) -> Result<ExecResult, String> {
+        let resources = req
+            .resources
+            .clone()
+            .unwrap_or_else(|| ResourceRequirements {
+                memory_mib: req.memory_max_mib,
+                ..ResourceRequirements::default()
+            });
+
         let latest = self.telemetry.read().await.get(&self.cfg.node_id).cloned();
         let _lease = self
             .sched
-            .try_admit_exec(req.priority, req.memory_max_mib, latest.as_ref())
+            .try_admit_exec_with_resources(req.priority, &resources, latest.as_ref())
             .map_err(|e| e.to_string())?;
 
-        let (workdir, ws_opt) = if let Some(ws_id) = req.workspace_id {
-            let ws = self
-                .meta
-                .reader()
-                .get_workspace(ws_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("workspace {ws_id} not found"))?;
-            let dir = self.ws.live_dir(ws.tenant_id, ws.id);
-            (dir, Some(ws))
-        } else {
-            let fallback = self
-                .data_dir
-                .join("exec_scratch")
-                .join(req.tenant_id.to_string());
-            std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
-            (fallback, None)
+        // EVERY execution (including ordinary legacy Tier A) reserves through HostReservationTable
+        // so non-exclusive native jobs hold LOCK_SH|NB and exclusive/Tier B jobs hold LOCK_EX|NB
+        // on the root-provisioned shared host lock inode through confirmed teardown.
+        let attempt = req.attempt.clone().unwrap_or_else(|| AttemptIdentity {
+            run_id: "adhoc".into(),
+            task_id: "exec".into(),
+            attempt_id: format!("adhoc-{}", now_unix_ms()),
+            owner_generation: 1,
+        });
+        let now = now_unix_ms();
+        let offer = ReservationOffer {
+            contract_version: if req.contract_version == 0 {
+                EXEC_CONTRACT_VERSION
+            } else {
+                req.contract_version
+            },
+            node_id: self.cfg.node_id,
+            tenant_id: req.tenant_id,
+            attempt: attempt.clone(),
+            sandbox: req.sandbox,
+            priority: req.priority,
+            resources: resources.clone(),
+            lease_ttl_secs: req.timeout_secs.saturating_add(30).max(60),
+            issued_at_ms: now,
         };
+        let receipt = self
+            .host_reservations
+            .try_reserve(&offer, now)
+            .map_err(|rej| format!("worker reservation rejected: {}", rej.reason))?;
+        self.sched
+            .sync_external_reservations(&self.host_reservations.summary());
 
-        let mut res = self
-            .exec
-            .run(req, &workdir)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut exec_token: Option<u64> = None;
 
-        if let Some(ws) = ws_opt
-            && let Ok((snap, _)) = self.snapshot_ws_internal(&ws, "exec-output".into()).await
-        {
-            res.output_snap_id = Some(snap.snap_id);
+        let run_result = async {
+            // Initial binding validation before staging.
+            self.host_reservations.verify_active_binding(
+                &receipt.reservation_id,
+                req.tenant_id,
+                self.cfg.node_id,
+                local_boot_id(),
+                &receipt.attempt,
+                &resources,
+                now_unix_ms(),
+            )?;
+
+            let (workdir, ws_opt) = if let Some(ws_id) = req.workspace_id {
+                let ws = self
+                    .meta
+                    .reader()
+                    .get_workspace(ws_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("workspace {ws_id} not found"))?;
+                let dir = self.ws.live_dir(ws.tenant_id, ws.id);
+                (dir, Some(ws))
+            } else {
+                let suffix = format!("{}_{}", attempt.run_id, attempt.attempt_id);
+                let fallback = self.data_dir.join("exec_scratch").join(suffix);
+                std::fs::create_dir_all(&fallback).map_err(|e| e.to_string())?;
+                (fallback, None)
+            };
+
+            let run_id = attempt.run_id.clone();
+            let task_id = attempt.task_id.clone();
+            let attempt_id = attempt.attempt_id.clone();
+
+            for binding in &req.inputs {
+                self.stage_input_binding(binding, req.tenant_id, &run_id, &task_id, &workdir)
+                    .await?;
+            }
+
+            // Re-verify active receipt & full binding AFTER staging, immediately before calling the
+            // backend. Pins the OS HostLockGuard against reap_expired through confirmed teardown
+            // and guarantees a duplicate execution with the same receipt cannot overlap or steal it.
+            let (_claimed_snap, token) = self.host_reservations.begin_execution(
+                &receipt.reservation_id,
+                req.tenant_id,
+                self.cfg.node_id,
+                local_boot_id(),
+                &receipt.attempt,
+                &resources,
+                now_unix_ms(),
+            )?;
+            exec_token = Some(token);
+
+            let mut res = if req.sandbox == SandboxTier::TierB || receipt.granted_profile.is_some()
+            {
+                let Some(ref prof) = receipt.granted_profile else {
+                    return Err(
+                        "Tier B execution requires a negotiated guest profile (no Tier A fallback)"
+                            .into(),
+                    );
+                };
+                if let Some(backend) = self.find_guest_backend_for_profile(prof).await {
+                    let timeout = Duration::from_secs(req.timeout_secs.clamp(1, 3600));
+                    match tokio::time::timeout(timeout, backend.execute(&receipt, req, &workdir))
+                        .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            // Confirm guest teardown BEFORE releasing the reservation & host lock.
+                            let _ = backend
+                                .cancel(&receipt.reservation_id, &receipt.attempt)
+                                .await;
+                            return Err(format!(
+                                "guest supervisor '{}' failed: {e}",
+                                backend.backend_name()
+                            ));
+                        }
+                        Err(_) => {
+                            // Timed out: confirm guest teardown BEFORE releasing the host lock.
+                            let _ = backend
+                                .cancel(&receipt.reservation_id, &receipt.attempt)
+                                .await;
+                            ExecResult {
+                                executed_on: self.cfg.node_id,
+                                sandbox_used: backend.backend_name().into(),
+                                exit_code: -1,
+                                stdout: String::new(),
+                                stderr: format!(
+                                    "guest execution timed out after {}s; teardown confirmed",
+                                    timeout.as_secs()
+                                ),
+                                elapsed_ms: timeout.as_millis() as u64,
+                                timed_out: true,
+                                output_snap_id: None,
+                                committed_outputs: Vec::new(),
+                                failure_class: Some(FailureClass::Timeout),
+                            }
+                        }
+                    }
+                } else if prof.name == "cloud-hypervisor-default" {
+                    // Native Cloud Hypervisor path (refuses if unavailable; never falls back to Tier A).
+                    self.exec
+                        .run(req, &workdir)
+                        .await
+                        .map_err(|e| e.to_string())?
+                } else {
+                    return Err(format!(
+                        "no registered Tier B guest supervisor backend for profile '{}' (no Tier A fallback)",
+                        prof.name
+                    ));
+                }
+            } else {
+                self.exec
+                    .run(req, &workdir)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+
+            // Capture declared named outputs; failed required output capture MUST fail the commit.
+            if res.exit_code == 0 && !res.timed_out && !req.outputs.is_empty() {
+                let acl = ArtifactAcl {
+                    tenant_id: req.tenant_id,
+                    run_id: run_id.clone(),
+                    authorized_consumers: Vec::new(),
+                };
+                let artifacts = self.artifacts.clone();
+                let cas = self.cas.clone();
+                let specs = req.outputs.clone();
+                let wd = workdir.clone();
+                let node_id = self.cfg.node_id;
+                let capture = tokio::task::spawn_blocking(move || {
+                    artifacts.capture_and_publish_outputs(
+                        &wd,
+                        &specs,
+                        &acl,
+                        &task_id,
+                        &attempt_id,
+                        node_id,
+                        &cas,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+
+                match capture {
+                    Ok(manifests) => {
+                        res.committed_outputs = manifests;
+                    }
+                    Err(e) => {
+                        res.exit_code = 1;
+                        res.failure_class = Some(FailureClass::InvalidOutput);
+                        if !res.stderr.is_empty() {
+                            res.stderr.push('\n');
+                        }
+                        res.stderr
+                            .push_str(&format!("required output capture failed: {e}"));
+                    }
+                }
+            }
+
+            if res.exit_code == 0
+                && let Some(ws) = ws_opt
+                && let Ok((snap, _)) = self.snapshot_ws_internal(&ws, "exec-output".into()).await
+            {
+                res.output_snap_id = Some(snap.snap_id);
+            }
+            Ok(res)
         }
-        Ok(res)
+        .await;
+
+        // Release reservation & OS host lock ONLY AFTER execution and any cancel teardown completed:
+        // - If this call claimed `exec_token`, release ONLY by matching `exec_token`.
+        // - If it failed before `begin_execution`, release only if still unstarted (never stealing
+        //   an active execution's lock).
+        if let Some(token) = exec_token {
+            self.host_reservations
+                .release_execution(&receipt.reservation_id, token);
+        } else {
+            self.host_reservations
+                .release_if_unstarted(&receipt.reservation_id);
+        }
+        self.sched
+            .sync_external_reservations(&self.host_reservations.summary());
+        run_result
     }
 
     async fn route_infer(&self, req: &InferRequest) -> Result<InferReply, String> {
@@ -1536,10 +1996,26 @@ impl DaemonState {
             LocalRequest::ExecRun { req, target_node } => {
                 let nodes = self.meta.reader().list_nodes().unwrap_or_default();
                 let tel = self.telemetry.read().await.clone();
-                let chosen = self
-                    .sched
-                    .pick_exec_node(&nodes, &tel, req.priority, req.sandbox, target_node)
-                    .unwrap_or(self.cfg.node_id);
+                let resources = req
+                    .resources
+                    .clone()
+                    .unwrap_or_else(|| ResourceRequirements {
+                        memory_mib: req.memory_max_mib,
+                        ..ResourceRequirements::default()
+                    });
+                let decision = match self.sched.evaluate_exec_placement(
+                    &nodes,
+                    &tel,
+                    req.priority,
+                    req.sandbox,
+                    &resources,
+                    target_node,
+                    Instant::now(),
+                ) {
+                    Ok(d) => d,
+                    Err(e) => return LocalResponse::Error(format!("placement rejected: {e}")),
+                };
+                let chosen = decision.chosen_node;
 
                 if chosen == self.cfg.node_id {
                     match self.execute_locally(&req).await {
@@ -1568,6 +2044,9 @@ impl DaemonState {
                         .await
                     {
                         Ok(PeerRpcResponse::ExecCompleted(res)) => {
+                            for m in &res.committed_outputs {
+                                self.artifacts.register_manifest(m.clone());
+                            }
                             LocalResponse::ExecCompleted(res)
                         }
                         Ok(PeerRpcResponse::Error(e)) => LocalResponse::Error(e),
@@ -1603,9 +2082,25 @@ impl DaemonHandle {
         data_dir: &Path,
         listen_override: Option<&str>,
     ) -> Result<Self, DaemonError> {
+        Self::start_with_options(
+            data_dir,
+            DaemonOptions {
+                listen_override: listen_override.map(ToString::to_string),
+                ..DaemonOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Start `tarskid` with explicit options, including opt-in `GuestSupervisorBackend` instances
+    /// and a custom shared host lock path.
+    pub async fn start_with_options(
+        data_dir: &Path,
+        opts: DaemonOptions,
+    ) -> Result<Self, DaemonError> {
         let mut cfg = NodeConfig::load(data_dir)?;
-        if let Some(ov) = listen_override {
-            cfg.listen_addr = ov.to_string();
+        if let Some(ov) = opts.listen_override {
+            cfg.listen_addr = ov;
         }
         let id_dir = NodeConfig::identity_dir(data_dir);
         let identity = NodeIdentity::load_from_dir(&id_dir)?;
@@ -1629,6 +2124,28 @@ impl DaemonHandle {
         let sched = StormScheduler::new(cfg.node_id, cfg.node_name.clone());
         let infer = InferenceManager::new(cas.models_dir().to_path_buf());
         let exec = ExecRunner::new(cfg.node_id, data_dir)?;
+
+        // Probe opt-in guest supervisor backends before advertising profiles or Tier B readiness.
+        let mut probed_backends: Vec<Arc<dyn GuestSupervisorBackend>> = Vec::new();
+        for backend in opts.guest_backends {
+            match backend.probe().await {
+                Ok(()) => {
+                    info!(
+                        backend = backend.backend_name(),
+                        profiles = backend.advertised_profiles().len(),
+                        "registered probed GuestSupervisorBackend"
+                    );
+                    probed_backends.push(backend);
+                }
+                Err(reason) => {
+                    warn!(
+                        backend = backend.backend_name(),
+                        reason = %reason,
+                        "guest supervisor backend probe failed; not advertising its profiles"
+                    );
+                }
+            }
+        }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -1703,7 +2220,9 @@ impl DaemonHandle {
             if !already_bootstrapped {
                 let mut profile = NodeProfile::detect_local(cfg.role);
                 profile.cow_fs = ws.backend_kind();
-                profile.sandbox_tiers = exec.supported_tiers();
+                let (boot_tiers, _, _) =
+                    collect_capabilities(&exec, &probed_backends, 1, 2048, 1024);
+                profile.sandbox_tiers = boot_tiers;
                 let self_info = RaftNodeInfo {
                     node_id: cfg.node_id,
                     name: cfg.node_name.clone(),
@@ -1721,14 +2240,51 @@ impl DaemonHandle {
 
         let initial_rev = meta.reader().rev_epoch().unwrap_or(1);
         let init_node_id = cfg.node_id;
-        let initial_sample =
+        let mut initial_sample =
             tokio::task::spawn_blocking(move || collect_local_telemetry(init_node_id))
                 .await
                 .ok();
         let mut init_map = HashMap::new();
-        if let Some(s) = initial_sample {
-            init_map.insert(init_node_id, s);
-        }
+        let (init_cpus, init_mem, init_scratch, init_profiles) =
+            if let Some(ref mut s) = initial_sample {
+                let (tiers, profiles, services) = collect_capabilities(
+                    &exec,
+                    &probed_backends,
+                    s.host_cpus,
+                    s.mem_avail_mib,
+                    s.scratch_avail_mib,
+                );
+                s.sandbox_tiers = tiers;
+                s.guest_profiles = profiles.clone();
+                s.services = services;
+                sched.on_local_telemetry(s);
+                s.reservations = sched.local_reservation_summary();
+                let _ = sched.record_telemetry(s.clone(), Instant::now());
+                let tuple = (
+                    s.host_cpus.max(1),
+                    s.mem_total_mib.max(2048),
+                    s.scratch_avail_mib.max(1024),
+                    profiles,
+                );
+                init_map.insert(init_node_id, s.clone());
+                tuple
+            } else {
+                let (_, profiles, _) = collect_capabilities(&exec, &probed_backends, 1, 2048, 1024);
+                (1, 2048, 1024, profiles)
+            };
+
+        let host_lock_path = resolve_host_lock_path(data_dir, opts.host_lock_path);
+        let host_reservations = Arc::new(HostReservationTable::new(HostCapacityConfig {
+            node_id: cfg.node_id,
+            boot_id: local_boot_id().to_string(),
+            host_cpus: init_cpus,
+            allocatable_mem_mib: init_mem,
+            allocatable_scratch_mib: init_scratch,
+            profiles: init_profiles,
+            lock_file_path: host_lock_path,
+            draining: false,
+        }));
+        let artifacts = Arc::new(ArtifactRegistry::new());
 
         let state = Arc::new(DaemonState {
             data_dir: data_dir.to_path_buf(),
@@ -1741,7 +2297,10 @@ impl DaemonHandle {
             cas,
             cas_client,
             ws,
+            artifacts,
             sched,
+            host_reservations,
+            guest_backends: RwLock::new(probed_backends),
             infer,
             exec,
             telemetry: RwLock::new(init_map),
@@ -1882,6 +2441,70 @@ impl DaemonHandle {
 
     pub fn meta(&self) -> &MetaEngine {
         &self.state.meta
+    }
+
+    /// Return the configured shared host exclusion lock path (`HostLockGuard` inode).
+    pub fn host_lock_path(&self) -> PathBuf {
+        self.state.host_reservations.lock_file_path()
+    }
+
+    /// Probe and register an opt-in `GuestSupervisorBackend` at runtime, propagating its profiles,
+    /// services, and `SandboxTier::TierB` capability into reservations and live cluster gossip.
+    pub async fn register_guest_backend(
+        &self,
+        backend: Arc<dyn GuestSupervisorBackend>,
+    ) -> Result<Vec<GuestProfileSpec>, DaemonError> {
+        backend.probe().await.map_err(|reason| {
+            DaemonError::Other(format!(
+                "guest supervisor '{}' probe failed: {reason}",
+                backend.backend_name()
+            ))
+        })?;
+        let profiles = backend.advertised_profiles();
+        self.state.guest_backends.write().await.push(backend);
+        self.state.refresh_and_gossip_telemetry().await;
+        Ok(profiles)
+    }
+
+    /// Look up the full active reservation binding (tenant, node, boot, expiry, resources, attempt).
+    pub fn active_reservation(&self, reservation_id: &str) -> Option<ActiveReservationSnapshot> {
+        self.state
+            .host_reservations
+            .get_active(reservation_id, now_unix_ms())
+    }
+
+    /// Cancel an active guest reservation, awaiting confirmed teardown before releasing the lease
+    /// and host lock.
+    pub async fn cancel_reservation(
+        &self,
+        reservation_id: &str,
+        attempt: &AttemptIdentity,
+    ) -> Result<(), DaemonError> {
+        let snap = self
+            .state
+            .host_reservations
+            .get_active(reservation_id, now_unix_ms())
+            .ok_or_else(|| {
+                DaemonError::Other(format!("reservation '{reservation_id}' not active"))
+            })?;
+        if snap.receipt.attempt != *attempt {
+            return Err(DaemonError::Other(format!(
+                "reservation '{reservation_id}' attempt mismatch"
+            )));
+        }
+        if let Some(ref prof) = snap.receipt.granted_profile
+            && let Some(backend) = self.state.find_guest_backend_for_profile(prof).await
+        {
+            backend
+                .cancel(reservation_id, attempt)
+                .await
+                .map_err(DaemonError::Exec)?;
+        }
+        self.state.host_reservations.release(reservation_id);
+        self.state
+            .sched
+            .sync_external_reservations(&self.state.host_reservations.summary());
+        Ok(())
     }
 
     /// Execute a local request directly (same path as `tarski` CLI over Unix socket).

@@ -13,8 +13,9 @@ use crate::meta::{
     TenantRecord,
 };
 use crate::storage::{
-    BlobManifest, CasBlobInfo, CasPullResult, WorkspaceDiffEntry, WorkspaceManifest,
-    WorkspaceMergeResult, WorkspaceRecord, WorkspaceSnapRecord, WorkspaceSyncResult,
+    ArtifactManifest, BlobManifest, CasBlobInfo, CasPullResult, WorkspaceDiffEntry,
+    WorkspaceManifest, WorkspaceMergeResult, WorkspaceRecord, WorkspaceSnapRecord,
+    WorkspaceSyncResult,
 };
 use crate::telemetry::{FabricPlan, NodeTelemetry};
 
@@ -143,6 +144,13 @@ pub enum PeerRpcRequest {
     },
     /// Instruct a peer to pull missing FastCDC chunks over `tarski-cas/1` and hydrate a CoW snapshot.
     WsApplySync(Box<WsApplySyncRequest>),
+    /// Fetch an authorized immutable task `ArtifactManifest` + peer `tarski-cas/1` address.
+    ArtifactGetManifest {
+        artifact_digest: Digest,
+        tenant_id: TenantId,
+        run_id: String,
+        consumer_task_id: String,
+    },
     /// Execute a sandboxed tool command on a remote peer (`tarski-execd`).
     RemoteExec(Box<ExecRequest>),
     /// Route an inference request to a remote peer hosting the target capability tier.
@@ -169,6 +177,10 @@ pub enum PeerRpcResponse {
         chunks_fetched: u32,
         chunks_skipped: u32,
         bytes_fetched: u64,
+    },
+    ArtifactManifest {
+        manifest: Box<ArtifactManifest>,
+        cas_addr: String,
     },
     ExecCompleted(Box<ExecResult>),
     InferCompleted(Box<InferReply>),

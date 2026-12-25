@@ -358,6 +358,12 @@ enum CiCmd {
         show_output: bool,
         #[arg(long)]
         report_json: Option<PathBuf>,
+        /// Optional durable run checkpoint path for restart recovery.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Resume an interrupted run from an existing durable checkpoint file.
+        #[arg(long)]
+        recover: Option<PathBuf>,
     },
 }
 
@@ -776,6 +782,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 no_ledger,
                 show_output,
                 report_json,
+                checkpoint,
+                recover,
             } => {
                 return ci_runner::run_ci_pipeline(
                     &cli.socket,
@@ -786,6 +794,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                         record_ledger: !no_ledger,
                         show_output,
                         report_json,
+                        checkpoint_path: checkpoint,
+                        recover_from: recover,
                         emit_json: cli.json,
                     },
                 )
@@ -958,12 +968,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                 };
                 LocalRequest::ExecRun {
                     req: Box::new(ExecRequest {
+                        contract_version: tarski_proto::EXEC_CONTRACT_VERSION,
                         tenant_id,
                         job_id: None,
+                        attempt: None,
                         workspace_id: ws,
                         command,
                         sandbox: sandbox.into(),
                         priority: priority.into(),
+                        resources: None,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
                         egress_allow: egress,
                         timeout_secs,
                         memory_max_mib: mem_mib,
@@ -1402,21 +1417,37 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }
         LocalResponse::SchedSnapshot(snaps) => {
-            println!("Cluster Storm Scheduler & Coupled DRAM-BW Snapshot:");
+            println!("Cluster Storm Scheduler & Capacity Inventory Snapshot:");
             for s in snaps {
+                let age = s
+                    .telemetry_age_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "none".into());
+                let excl = s
+                    .exclusion_reason
+                    .as_deref()
+                    .map(|r| format!(" | excl={r}"))
+                    .unwrap_or_default();
                 println!(
-                    "  - {} ({}) [{:?}] schedulable={} | DRAM_BW={}/{} | RAM_avail={}MiB | VRAM={}MiB | exec={} infer={} frozen={}",
+                    "  - {} ({}) [{:?}/{:?}] age={} schedulable={} | vCPU={}/{} DRAM_BW={}/{} | RAM_avail={}MiB (rsv={}MiB) | scratch={}MiB | VRAM={}MiB | exec={} infer={} excl_lock={}{}",
                     s.node_name,
                     s.node_id.short(),
+                    s.readiness,
                     s.storm_state,
+                    age,
                     s.schedulable,
+                    s.reserved_vcpus,
+                    s.host_cpus,
                     s.dram_bw_used,
                     s.dram_bw_budget,
                     s.mem_avail_mib,
+                    s.reserved_mem_mib,
+                    s.scratch_avail_mib,
                     s.vram_budget_mib,
                     s.active_exec_jobs,
                     s.active_infer_pools,
-                    s.frozen_batch_cgroups
+                    s.exclusive_host_held,
+                    excl
                 );
             }
         }

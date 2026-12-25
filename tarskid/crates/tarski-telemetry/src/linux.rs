@@ -1,9 +1,15 @@
 use std::fs;
 use std::path::Path;
 
-use tarski_proto::{LinkKind, LinkTelemetry, NodeId, NodeTelemetry, now_unix_ms};
+use tarski_proto::{
+    LinkKind, LinkTelemetry, NodeId, NodeReadinessState, NodeReservationSummary, NodeTelemetry,
+    SandboxTier, now_unix_ms,
+};
 
-use crate::{compute_storm_state, current_rss_kib, parse_linux_meminfo, parse_linux_psi};
+use crate::{
+    available_scratch_mib, compute_storm_state, current_rss_kib, host_cpu_count, local_boot_id,
+    next_report_seq, parse_linux_meminfo, parse_linux_psi,
+};
 
 fn read_u64(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
@@ -176,8 +182,13 @@ pub fn collect(node_id: NodeId) -> NodeTelemetry {
     NodeTelemetry {
         node_id,
         ts_ms: now_unix_ms(),
+        boot_id: local_boot_id().to_string(),
+        report_seq: next_report_seq(),
+        host_cpus: host_cpu_count(),
         mem_total_mib,
         mem_avail_mib,
+        scratch_avail_mib: available_scratch_mib(Path::new("/var/lib/tarski"))
+            .max(available_scratch_mib(Path::new("/"))),
         psi_mem_some_avg10: psi_some,
         psi_mem_full_avg10: psi_full,
         vram_limit_pct,
@@ -191,5 +202,10 @@ pub fn collect(node_id: NodeId) -> NodeTelemetry {
         links: collect_links(),
         storm_state,
         daemon_rss_kib: current_rss_kib(),
+        readiness: NodeReadinessState::Ready,
+        reservations: NodeReservationSummary::default(),
+        guest_profiles: Vec::new(),
+        sandbox_tiers: vec![SandboxTier::TierA],
+        services: Vec::new(),
     }
 }

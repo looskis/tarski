@@ -1474,6 +1474,7 @@ dependencies = [
  "tarski-ci",
  "tarski-net",
  "tarski-proto",
+ "tarski-ws",
  "tempfile",
  "tokio",
 ]
@@ -1521,8 +1522,10 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tarski-cas",
  "tarski-proto",
  "tarski-sched",
+ "tarski-ws",
  "tempfile",
  "thiserror",
 ]
@@ -1606,6 +1609,7 @@ dependencies = [
 name = "tarski-telemetry"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tarski-proto",
 ]
 
@@ -1631,6 +1635,7 @@ dependencies = [
  "serde_json",
  "tarski-auth",
  "tarski-cas",
+ "tarski-ci",
  "tarski-exec",
  "tarski-infer",
  "tarski-meta",
