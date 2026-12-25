@@ -1,8 +1,16 @@
-# Tarski OS
+<h1>
+  <a name="tarski-os"></a>
+  <picture>
+    <source media="(max-width: 640px)" srcset="docs/brand/tarski-compact.jpg">
+    <img src="docs/brand/tarski.jpg" width="100%" alt="Tarski OS — Many Macs, one computer.">
+  </picture>
+</h1>
 
-**Tarski OS** is an ultra-lean, agent-native operating system and multi-OS fabric built for **distributed intelligence and distributed compute** across Apple Silicon and heterogeneous peers.
+**Tarski OS** is an experimental operating system for Apple silicon. Connect Macs over USB4 or a local network to share storage and split inference jobs, builds and tests across the machines.
 
-Instead of treating each machine as an isolated desktop calling remote cloud APIs—or bolting heavyweight datacenter orchestration (Kubernetes + Ceph) onto edge hardware—Tarski turns a group of personal or rack-mounted machines linked by **40 Gbps USB4 (`rxe0` RoCEv2), LAN, or WireGuard** into a single, physics-aware compute and intelligence swarm. Humans work interactively on any display-attached machine—issuing jobs by voice or text, inspecting live diffs, terminals, and permissions—while parallel agent swarms burst light, batched, and multi-node heavy inference alongside sandboxed builds and tests across the entire cluster without OOMs, thermal collapse, or noisy-neighbor stalls.
+The `tarskid` service runs on macOS and Linux. On a Mac, try the two-node test before connecting a second machine.
+
+[**Try two nodes**](#try-it-now) · [Mac quickstart](docs/mac-quickstart.md) · [Architecture](docs/rfc-0001-tarski-os-architecture.md) · [Hardware results](docs/hardware-status.md)
 
 ---
 
