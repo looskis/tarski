@@ -1831,3 +1831,98 @@ async fn learner_ws_create_snapshot_fork_and_exec_read_after_write_visibility() 
     d2.shutdown().await.unwrap();
     d1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn two_node_remote_exec_survives_past_control_rpc_timeout() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let addr1 = reserve_free_udp_addr();
+    let addr2 = reserve_free_udp_addr();
+
+    init_cluster(dir1.path(), "coord-node", &addr1, NodeRole::Workstation).unwrap();
+    let d1 = DaemonHandle::start(dir1.path(), None).await.unwrap();
+    assert_eq!(
+        d1.meta().wait_for_leader(Duration::from_secs(5)).await,
+        Some(d1.node_id())
+    );
+
+    let tok = match d1
+        .local_call(LocalRequest::MintJoinToken {
+            role: RaftRole::Voter,
+            ttl_secs: 300,
+        })
+        .await
+    {
+        LocalResponse::JoinToken { token, .. } => token,
+        other => panic!("expected JoinToken, got {other:?}"),
+    };
+    join_cluster(dir2.path(), "slow-worker", &addr2, &tok, NodeRole::Worker)
+        .await
+        .unwrap();
+    let d2 = DaemonHandle::start(dir2.path(), None).await.unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            matches!(
+                d1.local_call(LocalRequest::Status).await,
+                LocalResponse::Status(s) if s.voters.len() == 2 && s.telemetry.len() == 2
+            )
+        })
+        .await
+    );
+
+    let tenant = match d1
+        .local_call(LocalRequest::CreateTenant {
+            name: "long-exec".into(),
+            quota_vram_mib: 12288,
+            quota_storage_gib: 100,
+            priority_weight: 10,
+        })
+        .await
+    {
+        LocalResponse::Tenant(t) => t,
+        other => panic!("expected Tenant, got {other:?}"),
+    };
+
+    // Execute a remote command on Node 2 that sleeps 4.0s (> 3s control RPC timeout).
+    let start = Instant::now();
+    let res = match d1
+        .local_call(LocalRequest::ExecRun {
+            req: Box::new(ExecRequest {
+                contract_version: tarski_proto::EXEC_CONTRACT_VERSION,
+                tenant_id: tenant.id,
+                job_id: None,
+                attempt: None,
+                workspace_id: None,
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "sleep 4 && echo remote_long_ok".into(),
+                ],
+                sandbox: SandboxTier::TierA,
+                priority: PriorityClass::P1ForegroundAgent,
+                resources: None,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                egress_allow: Vec::new(),
+                timeout_secs: 20,
+                memory_max_mib: 256,
+                env: Vec::new(),
+            }),
+            target_node: Some(d2.node_id()),
+        })
+        .await
+    {
+        LocalResponse::ExecCompleted(r) => *r,
+        other => panic!("expected long RemoteExec (>3s) to succeed, got {other:?}"),
+    };
+    assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+    assert_eq!(res.executed_on, d2.node_id());
+    assert!(res.stdout.contains("remote_long_ok"));
+    assert!(
+        start.elapsed() >= Duration::from_secs(4),
+        "remote exec should have run full 4s sleep"
+    );
+
+    d2.shutdown().await.unwrap();
+    d1.shutdown().await.unwrap();
+}

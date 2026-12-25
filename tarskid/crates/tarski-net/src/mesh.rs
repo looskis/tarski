@@ -57,6 +57,39 @@ pub type PeerHandler = Arc<
 pub type EnrollHandler =
     Arc<dyn Fn(EnrollRequest) -> Pin<Box<dyn Future<Output = EnrollReply> + Send>> + Send + Sync>;
 
+/// Compute a bounded per-RPC deadline so control/heartbeat/Raft RPCs fail fast while
+/// synchronous long-running `RemoteExec` and bulk `WsApplySync` calls get adequate headroom
+/// for staging, execution, output capture, and confirmed guest teardown.
+pub fn rpc_timeout_for(req: &PeerRpcRequest) -> std::time::Duration {
+    use std::time::Duration;
+    match req {
+        PeerRpcRequest::Ping { .. }
+        | PeerRpcRequest::TelemetryGossip(_)
+        | PeerRpcRequest::RevokeBroadcast { .. }
+        | PeerRpcRequest::RaftAppendEntries(_)
+        | PeerRpcRequest::RaftVote(_)
+        | PeerRpcRequest::RaftPreVote(_) => Duration::from_secs(3),
+        PeerRpcRequest::ForwardMetaWrite(_)
+        | PeerRpcRequest::CasStatDigests { .. }
+        | PeerRpcRequest::CasGetManifest { .. }
+        | PeerRpcRequest::WsGetManifest { .. }
+        | PeerRpcRequest::ArtifactGetManifest { .. } => Duration::from_secs(10),
+        PeerRpcRequest::RaftInstallSnapshot(_) => Duration::from_secs(30),
+        PeerRpcRequest::WsApplySync(sync_req) => {
+            // 120s base + 1s per 4 MiB of workspace payload, clamped to 120s..=900s.
+            let extra = sync_req.manifest.total_bytes / (4 * 1024 * 1024);
+            Duration::from_secs(120u64.saturating_add(extra).clamp(120, 900))
+        }
+        PeerRpcRequest::RemoteExec(exec_req) => {
+            // Requested execution timeout (1..=3600s) + 300s headroom for input staging,
+            // output capture/CAS chunking, and confirmed guest teardown.
+            let exec_secs = exec_req.timeout_secs.clamp(1, 3600);
+            Duration::from_secs(exec_secs.saturating_add(300))
+        }
+        PeerRpcRequest::RemoteInfer(_) => Duration::from_secs(300),
+    }
+}
+
 /// Authenticated QUIC mTLS 1.3 control mesh (`tarski-ctrl/1`) + pinned enrollment (`tarski-enroll/1`).
 #[derive(Clone)]
 pub struct MeshTransport {
@@ -142,20 +175,39 @@ impl MeshTransport {
         Ok(conn)
     }
 
-    /// Execute a single authenticated request-response RPC over a QUIC bidirectional stream.
+    /// Execute a single authenticated request-response RPC over a QUIC bidirectional stream
+    /// using the per-RPC bounded deadline from `rpc_timeout_for`.
     pub async fn call_peer(
         &self,
         target: NodeId,
         addr: &str,
         req: PeerRpcRequest,
     ) -> Result<PeerRpcResponse, NetError> {
+        let timeout = rpc_timeout_for(&req);
+        self.call_peer_with_timeout(target, addr, req, timeout)
+            .await
+    }
+
+    /// Execute a single authenticated request-response RPC with an explicit bounded deadline.
+    /// Connection setup and request framing fail fast (`<= min(timeout, 10s)`), while reading the
+    /// response honors the full `timeout` (keeping QUIC alive via 2s transport keep-alives).
+    pub async fn call_peer_with_timeout(
+        &self,
+        target: NodeId,
+        addr: &str,
+        req: PeerRpcRequest,
+        timeout: std::time::Duration,
+    ) -> Result<PeerRpcResponse, NetError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(NetError::UnexpectedResponse("mesh transport closed".into()));
         }
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let connect_budget = timeout.min(std::time::Duration::from_secs(10));
+
+        let mut recv = tokio::time::timeout(connect_budget, async {
             let conn = self.get_or_connect(target, addr).await?;
             let open_res = conn.open_bi().await;
-            let (mut send, mut recv) = match open_res {
+            let (mut send, recv) = match open_res {
                 Ok(pair) => pair,
                 Err(_) => {
                     // Connection became stale between check and open_bi; reconnect once.
@@ -166,11 +218,25 @@ impl MeshTransport {
             };
             write_frame(&mut send, &req).await?;
             let _ = send.finish();
+            Ok::<_, NetError>(recv)
+        })
+        .await
+        .map_err(|_| {
+            NetError::UnexpectedResponse(format!(
+                "peer rpc connect/send timed out after {}s",
+                connect_budget.as_secs()
+            ))
+        })??;
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(remaining, async {
             let resp: PeerRpcResponse = read_frame(&mut recv).await?;
             Ok(resp)
         })
         .await
-        .map_err(|_| NetError::UnexpectedResponse("peer rpc timed out".into()))?
+        .map_err(|_| {
+            NetError::UnexpectedResponse(format!("peer rpc timed out after {}s", timeout.as_secs()))
+        })?
     }
 
     /// Spawn the inbound QUIC acceptor serving both `tarski-ctrl/1` (strict mTLS) and
@@ -405,5 +471,85 @@ pub async fn enroll_with_leader(
     match reply {
         EnrollReply::Ok(resp) => Ok(resp),
         EnrollReply::Err(msg) => Err(NetError::EnrollRejected(msg)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tarski_proto::{
+        Digest, EXEC_CONTRACT_VERSION, ExecRequest, PriorityClass, SandboxTier, SnapId, TenantId,
+        WorkspaceId, WorkspaceManifest, WorkspaceRecord, WorkspaceSnapRecord, WsApplySyncRequest,
+    };
+
+    #[test]
+    fn rpc_timeouts_separate_short_control_from_long_exec_and_sync() {
+        let nid = NodeId::from_bytes([1; 32]);
+        assert_eq!(
+            rpc_timeout_for(&PeerRpcRequest::Ping { from: nid }),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            rpc_timeout_for(&PeerRpcRequest::RaftAppendEntries(Vec::new())),
+            Duration::from_secs(3)
+        );
+
+        let exec_req = ExecRequest {
+            contract_version: EXEC_CONTRACT_VERSION,
+            tenant_id: TenantId::new(),
+            job_id: None,
+            attempt: None,
+            workspace_id: None,
+            command: vec!["/bin/true".into()],
+            sandbox: SandboxTier::TierB,
+            priority: PriorityClass::P1ForegroundAgent,
+            resources: None,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            egress_allow: Vec::new(),
+            timeout_secs: 900,
+            memory_max_mib: 10_240,
+            env: Vec::new(),
+        };
+        assert_eq!(
+            rpc_timeout_for(&PeerRpcRequest::RemoteExec(Box::new(exec_req))),
+            Duration::from_secs(1200)
+        );
+
+        let sync_req = WsApplySyncRequest {
+            workspace: WorkspaceRecord {
+                id: WorkspaceId::new(),
+                tenant_id: TenantId::new(),
+                name: "w".into(),
+                parent_workspace_id: None,
+                head_snap_id: None,
+                origin_node: nid,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            snap: WorkspaceSnapRecord {
+                snap_id: SnapId::new(),
+                workspace_id: WorkspaceId::new(),
+                parent_snap_id: None,
+                manifest_digest: Digest::hash(b"m"),
+                label: "l".into(),
+                file_count: 1,
+                total_bytes: 512 * 1024 * 1024,
+                origin_node: nid,
+                created_at_ms: 0,
+            },
+            manifest: WorkspaceManifest {
+                manifest_digest: Digest::hash(b"m"),
+                files: Vec::new(),
+                total_bytes: 512 * 1024 * 1024,
+            },
+            source_node: nid,
+            source_cas_addr: "127.0.0.1:7421".into(),
+        };
+        assert_eq!(
+            rpc_timeout_for(&PeerRpcRequest::WsApplySync(Box::new(sync_req))),
+            Duration::from_secs(248)
+        );
     }
 }
