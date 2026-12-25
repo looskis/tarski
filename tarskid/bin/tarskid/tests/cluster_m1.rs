@@ -1926,3 +1926,219 @@ async fn two_node_remote_exec_survives_past_control_rpc_timeout() {
     d2.shutdown().await.unwrap();
     d1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn four_node_concurrent_artifact_fanout_skips_incomplete_manifest_holders() {
+    use std::sync::Arc;
+    use tarski_proto::{AttemptIdentity, EXEC_CONTRACT_VERSION, InputBinding, NamedOutputSpec};
+    use tokio::task::JoinSet;
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let dir3 = tempfile::tempdir().unwrap();
+    let dir4 = tempfile::tempdir().unwrap();
+    let addr1 = reserve_free_udp_addr();
+    let addr2 = reserve_free_udp_addr();
+    let addr3 = reserve_free_udp_addr();
+    let addr4 = reserve_free_udp_addr();
+
+    // Node 1 = coordinator (holds manifest metadata after RemoteExec, ZERO chunks locally!).
+    // Node 2 = producer (holds 100% of the multi-chunk artifact).
+    // Node 3 & Node 4 = concurrent consumers fanning out simultaneously (plus Node 1 consuming too).
+    init_cluster(dir1.path(), "coord-n1", &addr1, NodeRole::Workstation).unwrap();
+    let d1 = Arc::new(DaemonHandle::start(dir1.path(), None).await.unwrap());
+    assert_eq!(
+        d1.meta().wait_for_leader(Duration::from_secs(5)).await,
+        Some(d1.node_id())
+    );
+
+    let mut enrolled = Vec::new();
+    for (dir, name, addr) in [
+        (&dir2, "prod-n2", &addr2),
+        (&dir3, "cons-n3", &addr3),
+        (&dir4, "cons-n4", &addr4),
+    ] {
+        let tok = match d1
+            .local_call(LocalRequest::MintJoinToken {
+                role: RaftRole::Learner,
+                ttl_secs: 300,
+            })
+            .await
+        {
+            LocalResponse::JoinToken { token, .. } => token,
+            other => panic!("expected JoinToken, got {other:?}"),
+        };
+        join_cluster(dir.path(), name, addr, &tok, NodeRole::Worker)
+            .await
+            .unwrap();
+        enrolled.push(Arc::new(
+            DaemonHandle::start(dir.path(), None).await.unwrap(),
+        ));
+    }
+    let d2 = enrolled.remove(0);
+    let d3 = enrolled.remove(0);
+    let d4 = enrolled.remove(0);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let d1 = d1.clone();
+            async move {
+                matches!(
+                    d1.local_call(LocalRequest::Status).await,
+                    LocalResponse::Status(s) if s.nodes.len() == 4 && s.telemetry.len() == 4
+                )
+            }
+        })
+        .await,
+        "all 4 nodes must replicate membership and live telemetry"
+    );
+    // Ensure consumers also replicated all 4 nodes so they can discover peers.
+    for dn in [&d3, &d4] {
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                let dn = dn.clone();
+                async move {
+                    matches!(
+                        dn.local_call(LocalRequest::Status).await,
+                        LocalResponse::Status(s) if s.nodes.len() == 4
+                    )
+                }
+            })
+            .await
+        );
+    }
+
+    let tenant = match d1
+        .local_call(LocalRequest::CreateTenant {
+            name: "fanout-ci".into(),
+            quota_vram_mib: 12288,
+            quota_storage_gib: 100,
+            priority_weight: 10,
+        })
+        .await
+    {
+        LocalResponse::Tenant(t) => t,
+        other => panic!("expected Tenant, got {other:?}"),
+    };
+
+    // Produce a multi-chunk (~1.5 MiB) artifact on prod-n2 via coord-n1:
+    // coord-n1 registers the manifest metadata on RemoteExec return, while having ZERO chunks!
+    let prod_res = match d1
+        .local_call(LocalRequest::ExecRun {
+            req: Box::new(ExecRequest {
+                contract_version: EXEC_CONTRACT_VERSION,
+                tenant_id: tenant.id,
+                job_id: None,
+                attempt: Some(AttemptIdentity {
+                    run_id: "run-fanout".into(),
+                    task_id: "archive".into(),
+                    attempt_id: "archive-g1".into(),
+                    owner_generation: 1,
+                }),
+                workspace_id: None,
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "dd if=/dev/urandom of=tests.bundle bs=1024 count=1536 2>/dev/null && cksum tests.bundle".into(),
+                ],
+                sandbox: SandboxTier::TierA,
+                priority: PriorityClass::P1ForegroundAgent,
+                resources: None,
+                inputs: Vec::new(),
+                outputs: vec![NamedOutputSpec {
+                    name: "tests.bundle".into(),
+                    path: "tests.bundle".into(),
+                    required: true,
+                }],
+                egress_allow: Vec::new(),
+                timeout_secs: 20,
+                memory_max_mib: 256,
+                env: Vec::new(),
+            }),
+            target_node: Some(d2.node_id()),
+        })
+        .await
+    {
+        LocalResponse::ExecCompleted(r) => *r,
+        other => panic!("expected producer ExecCompleted, got {other:?}"),
+    };
+    assert_eq!(prod_res.exit_code, 0, "stderr: {}", prod_res.stderr);
+    let expected_cksum = prod_res.stdout.trim().to_string();
+    assert_eq!(prod_res.committed_outputs.len(), 1);
+    let art = prod_res.committed_outputs[0].clone();
+    assert!(art.total_bytes >= 1536 * 1024);
+
+    // Concurrently fan out 3 consumers across cons-n3, cons-n4, and coord-n1 simultaneously!
+    // Even though coord-n1 holds metadata without chunks (and cons-n3/cons-n4 race to pull),
+    // no node ever advertises its cas_addr until it holds 100% of chunks locally.
+    let mut set = JoinSet::new();
+    for (idx, target) in [d3.node_id(), d4.node_id(), d1.node_id()]
+        .into_iter()
+        .enumerate()
+    {
+        let d1_c = d1.clone();
+        let art_c = art.clone();
+        set.spawn(async move {
+            let resp = d1_c
+                .local_call(LocalRequest::ExecRun {
+                    req: Box::new(ExecRequest {
+                        contract_version: EXEC_CONTRACT_VERSION,
+                        tenant_id: tenant.id,
+                        job_id: None,
+                        attempt: Some(AttemptIdentity {
+                            run_id: "run-fanout".into(),
+                            task_id: format!("pair-{idx}"),
+                            attempt_id: format!("pair-{idx}-g1"),
+                            owner_generation: 1,
+                        }),
+                        workspace_id: None,
+                        command: vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "cksum incoming/tests.bundle".into(),
+                        ],
+                        sandbox: SandboxTier::TierA,
+                        priority: PriorityClass::P1ForegroundAgent,
+                        resources: None,
+                        inputs: vec![InputBinding {
+                            name: "bundle".into(),
+                            producer_run_id: "run-fanout".into(),
+                            producer_task_id: art_c.producer_task_id.clone(),
+                            producer_attempt_id: art_c.producer_attempt_id.clone(),
+                            artifact_digest: art_c.artifact_digest,
+                            mount_path: "incoming".into(),
+                        }],
+                        outputs: Vec::new(),
+                        egress_allow: Vec::new(),
+                        timeout_secs: 30,
+                        memory_max_mib: 256,
+                        env: Vec::new(),
+                    }),
+                    target_node: Some(target),
+                })
+                .await;
+            (idx, target, resp)
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        let (idx, target, resp) = joined.unwrap();
+        let res = match resp {
+            LocalResponse::ExecCompleted(r) => *r,
+            other => panic!(
+                "concurrent consumer pair-{idx} on {} failed: {other:?}",
+                target.short()
+            ),
+        };
+        assert_eq!(res.exit_code, 0, "pair-{idx} stderr: {}", res.stderr);
+        assert_eq!(res.executed_on, target);
+        // Strip leading `incoming/` from cksum output to compare exact CRC + byte count!
+        let actual_cksum = res.stdout.trim().replace("incoming/", "");
+        assert_eq!(actual_cksum, expected_cksum);
+    }
+
+    Arc::try_unwrap(d4).ok().unwrap().shutdown().await.unwrap();
+    Arc::try_unwrap(d3).ok().unwrap().shutdown().await.unwrap();
+    Arc::try_unwrap(d2).ok().unwrap().shutdown().await.unwrap();
+    Arc::try_unwrap(d1).ok().unwrap().shutdown().await.unwrap();
+}

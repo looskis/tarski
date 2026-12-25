@@ -445,7 +445,17 @@ impl DaemonState {
             by_id.entry(*nid).or_insert_with(|| info.clone());
         }
         by_id.remove(&self.cfg.node_id);
-        by_id.into_values().collect()
+        let mut peers: Vec<RaftNodeInfo> = by_id.into_values().collect();
+        peers.sort_by_key(|n| n.node_id);
+        peers
+    }
+
+    fn has_all_manifest_chunks(&self, manifest: &tarski_proto::ArtifactManifest) -> bool {
+        manifest
+            .files
+            .iter()
+            .flat_map(|f| f.chunks.iter())
+            .all(|d| self.cas.has_chunk(*d))
     }
 
     /// Broadcast a newly committed revocation epoch to all peers concurrently (`< 100 ms` target).
@@ -687,10 +697,19 @@ impl DaemonState {
                 &run_id,
                 &consumer_task_id,
             ) {
-                Ok((manifest, _holders)) => PeerRpcResponse::ArtifactManifest {
-                    manifest: Box::new(manifest),
-                    cas_addr: self.cas_addr.to_string(),
-                },
+                Ok((manifest, _holders)) => {
+                    // Only advertise this node's CAS address when 100% of the manifest's chunks
+                    // are verified and present in local CAS (never advertise an incomplete holder).
+                    let cas_addr = if self.has_all_manifest_chunks(&manifest) {
+                        self.cas_addr.to_string()
+                    } else {
+                        String::new()
+                    };
+                    PeerRpcResponse::ArtifactManifest {
+                        manifest: Box::new(manifest),
+                        cas_addr,
+                    }
+                }
                 Err(e) => PeerRpcResponse::Error(e.to_string()),
             },
             PeerRpcRequest::RemoteExec(req) => match self.execute_locally(&req).await {
@@ -712,16 +731,19 @@ impl DaemonState {
         consumer_task_id: &str,
         workdir: &Path,
     ) -> Result<(), String> {
-        let (manifest, peer_source) = match self.artifacts.authorize_and_get(
+        let mut complete_sources: Vec<(NodeId, String)> = Vec::new();
+        let manifest = match self.artifacts.authorize_and_get(
             binding.artifact_digest,
             tenant_id,
             run_id,
             consumer_task_id,
         ) {
-            Ok((m, _holders)) => (m, None),
+            Ok((m, _holders)) => m,
             Err(_) => {
                 // Fetch authorized manifest from peers (digest knowledge alone never authorizes!).
-                let mut found = None;
+                // Never register locally until all chunks are pulled & verified; keep scanning if
+                // a peer returns an empty `cas_addr` (metadata-only or incomplete holder).
+                let mut found_manifest: Option<tarski_proto::ArtifactManifest> = None;
                 let mut last_err =
                     format!("artifact {} not found on any peer", binding.artifact_digest);
                 for peer in self.all_peer_nodes() {
@@ -740,9 +762,14 @@ impl DaemonState {
                         .await
                     {
                         Ok(PeerRpcResponse::ArtifactManifest { manifest, cas_addr }) => {
-                            self.artifacts.register_manifest((*manifest).clone());
-                            found = Some((*manifest, Some((peer.node_id, cas_addr))));
-                            break;
+                            let is_complete = !cas_addr.trim().is_empty();
+                            if found_manifest.is_none() {
+                                found_manifest = Some(*manifest);
+                            }
+                            if is_complete {
+                                complete_sources.push((peer.node_id, cas_addr));
+                                break;
+                            }
                         }
                         Ok(PeerRpcResponse::Error(e)) => {
                             last_err = e;
@@ -750,61 +777,98 @@ impl DaemonState {
                         _ => {}
                     }
                 }
-                found.ok_or(last_err)?
+                found_manifest.ok_or(last_err)?
             }
         };
 
-        // Ensure all required chunks are present and BLAKE3-verified in local CAS.
-        let missing_chunks: Vec<Digest> = manifest
+        // Ensure all required chunks are present and BLAKE3-verified in local CAS BEFORE
+        // registering the manifest locally (so we never advertise incomplete chunks to peers).
+        let unique_chunks: Vec<Digest> = manifest
             .files
             .iter()
             .flat_map(|f| f.chunks.iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
+            .collect();
+
+        let mut remaining: Vec<Digest> = unique_chunks
+            .iter()
+            .copied()
             .filter(|d| !self.cas.has_chunk(*d))
             .collect();
 
-        if !missing_chunks.is_empty() {
-            if let Some((peer_id, peer_cas_addr)) = peer_source {
-                self.cas_client
-                    .pull_chunks(&self.cas, peer_id, &peer_cas_addr, &missing_chunks)
+        if !remaining.is_empty() {
+            // 1. Try any peer that already confirmed it holds 100% of the chunks.
+            for (peer_id, peer_cas_addr) in &complete_sources {
+                if remaining.is_empty() {
+                    break;
+                }
+                if let Err(e) = self
+                    .cas_client
+                    .pull_chunks(&self.cas, *peer_id, peer_cas_addr, &remaining)
                     .await
-                    .map_err(|e| {
-                        format!("artifact chunk pull from {} failed: {e}", peer_id.short())
-                    })?;
-            } else {
-                let mut pulled = false;
-                for peer in self.all_peer_nodes() {
+                {
+                    warn!(
+                        peer = %peer_id.short(),
+                        error = %e,
+                        "complete artifact source pull failed; falling back to peer chunk stat"
+                    );
+                }
+                remaining.retain(|d| !self.cas.has_chunk(*d));
+            }
+
+            // 2. Fall back to CasStatDigests across all peers (prioritizing the producer node),
+            // pulling only the chunks each peer actually holds until all chunks are verified.
+            if !remaining.is_empty() {
+                let mut peers = self.all_peer_nodes();
+                let producer = manifest.producer_node;
+                peers.sort_by_key(|p| (p.node_id != producer, p.node_id));
+
+                for peer in peers {
+                    if remaining.is_empty() {
+                        break;
+                    }
                     if let Ok(PeerRpcResponse::CasHaveDigests { present, cas_addr }) = self
                         .mesh
                         .call_peer(
                             peer.node_id,
                             &peer.ctrl_addr,
                             PeerRpcRequest::CasStatDigests {
-                                digests: missing_chunks.clone(),
+                                digests: remaining.clone(),
                             },
                         )
                         .await
                         && !present.is_empty()
+                        && !cas_addr.trim().is_empty()
                     {
-                        self.cas_client
+                        if let Err(e) = self
+                            .cas_client
                             .pull_chunks(&self.cas, peer.node_id, &cas_addr, &present)
                             .await
-                            .map_err(|e| format!("artifact chunk pull failed: {e}"))?;
-                        if missing_chunks.iter().all(|d| self.cas.has_chunk(*d)) {
-                            pulled = true;
-                            break;
+                        {
+                            warn!(
+                                peer = %peer.node_id.short(),
+                                error = %e,
+                                "fallback artifact chunk pull failed; trying next peer"
+                            );
                         }
+                        remaining.retain(|d| !self.cas.has_chunk(*d));
                     }
                 }
-                if !pulled && missing_chunks.iter().any(|d| !self.cas.has_chunk(*d)) {
-                    return Err(format!(
-                        "missing chunks for input artifact '{}' ({})",
-                        binding.name, binding.artifact_digest
-                    ));
-                }
+            }
+
+            if !remaining.is_empty() {
+                return Err(format!(
+                    "missing {} chunk(s) for input artifact '{}' ({})",
+                    remaining.len(),
+                    binding.name,
+                    binding.artifact_digest
+                ));
             }
         }
+
+        // Register locally ONLY after 100% of chunks are verified in local CAS.
+        self.artifacts.register_manifest(manifest);
 
         let artifacts = self.artifacts.clone();
         let cas = self.cas.clone();
