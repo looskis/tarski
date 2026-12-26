@@ -15,7 +15,7 @@ use tarski_exec::{
     ActiveReservationSnapshot, DEFAULT_HOST_LOCK_PATH, ExecError, ExecRunner,
     GuestSupervisorBackend, HostCapacityConfig, HostReservationTable,
 };
-use tarski_infer::{InferenceManager, OpenAiGateway};
+use tarski_infer::{ClusterInferRouter, InferenceManager, OpenAiGateway};
 use tarski_meta::{MetaEngine, MetaError};
 use tarski_net::{
     EnrollHandler, EnrollReply, MeshTransport, NetError, PeerHandler, build_linux_tune_commands,
@@ -2253,6 +2253,25 @@ impl DaemonState {
     }
 }
 
+struct DeferredDaemonInferRouter {
+    state: std::sync::OnceLock<std::sync::Weak<DaemonState>>,
+}
+
+impl ClusterInferRouter for DeferredDaemonInferRouter {
+    fn route_infer<'a>(
+        &'a self,
+        req: &'a InferRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InferReply, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let Some(st) = self.state.get().and_then(|w| w.upgrade()) else {
+                return Err("daemon inference router not initialized".into());
+            };
+            st.route_infer(req).await
+        })
+    }
+}
+
 /// Live handle to a running `tarskid` instance (used both by the CLI binary and integration tests).
 pub struct DaemonHandle {
     state: Arc<DaemonState>,
@@ -2345,18 +2364,29 @@ impl DaemonHandle {
                 actual_addr.port().saturating_add(2),
             )
         };
-        let http_gateway =
-            match OpenAiGateway::start(preferred_http, infer.clone(), shutdown_rx.clone()).await {
-                Ok(gw) => gw,
-                Err(_) => {
-                    OpenAiGateway::start(
-                        "127.0.0.1:0".parse().unwrap(),
-                        infer.clone(),
-                        shutdown_rx.clone(),
-                    )
-                    .await?
-                }
-            };
+        let gw_router = Arc::new(DeferredDaemonInferRouter {
+            state: std::sync::OnceLock::new(),
+        });
+        let router_dyn: Arc<dyn ClusterInferRouter> = gw_router.clone();
+        let http_gateway = match OpenAiGateway::start_with_router(
+            preferred_http,
+            infer.clone(),
+            Some(router_dyn.clone()),
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(gw) => gw,
+            Err(_) => {
+                OpenAiGateway::start_with_router(
+                    "127.0.0.1:0".parse().unwrap(),
+                    infer.clone(),
+                    Some(router_dyn),
+                    shutdown_rx.clone(),
+                )
+                .await?
+            }
+        };
         let http_addr = http_gateway.local_addr();
 
         // Bind dedicated TCP+TLS 1.3 `tarski-cas/1` bulk server on `ctrl_port + 1` (fallback `:0`).
@@ -2493,6 +2523,8 @@ impl DaemonHandle {
             telemetry: RwLock::new(init_map),
             cached_rev_epoch: AtomicU64::new(initial_rev),
         });
+
+        let _ = gw_router.state.set(Arc::downgrade(&state));
 
         let peer_state = Arc::downgrade(&state);
         let peer_handler: PeerHandler = Arc::new(move |peer_id, req| {

@@ -215,6 +215,39 @@ pub fn parse_linux_meminfo(text: &str) -> (u64, u64) {
     (total_kib / 1024, avail_kib / 1024)
 }
 
+/// Parse `drm_aurora` `/sys/devices/platform/soc/580000000.gpu/gpu_memory` text into
+/// `(vram_budget_mib, derived_limit_pct)`.
+///
+/// Prefers `client_limit` (bytes), falling back to `limit` (bytes).
+pub fn parse_linux_aurora_gpu_memory(text: &str, mem_total_mib: u64) -> Option<(u64, Option<u8>)> {
+    let mut limit_bytes: Option<u64> = None;
+    let mut client_limit_bytes: Option<u64> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "client_limit" => client_limit_bytes = Some(val),
+            "limit" => limit_bytes = Some(val),
+            _ => {}
+        }
+    }
+    let bytes = client_limit_bytes.or(limit_bytes)?;
+    if bytes == 0 {
+        return None;
+    }
+    let mib = bytes / (1024 * 1024);
+    let pct = mib
+        .saturating_mul(100)
+        .checked_div(mem_total_mib)
+        .map(|p| p.min(100) as u8);
+    Some((mib, pct))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +291,16 @@ mod tests {
 
         let mem = "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:   12288000 kB\n";
         assert_eq!(parse_linux_meminfo(mem), (16000, 12000));
+
+        let aurora_gpu = "limit 13706850304\nclient_limit 13217319936\nheld_limit 7832485888\n";
+        assert_eq!(
+            parse_linux_aurora_gpu_memory(aurora_gpu, 14939),
+            Some((12605, Some(84)))
+        );
+        assert_eq!(
+            parse_linux_aurora_gpu_memory("limit 10737418240\n", 16000),
+            Some((10240, Some(64)))
+        );
 
         let t = collect_local_telemetry(NodeId::from_bytes([0x01; 32]));
         assert!(t.mem_total_mib > 0, "expected real host mem_total_mib > 0");
