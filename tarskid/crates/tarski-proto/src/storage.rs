@@ -51,7 +51,19 @@ pub struct CasPullResult {
     pub materialized_path: Option<String>,
 }
 
-/// FastCDC-chunked file entry inside a CoW workspace Merkle manifest.
+/// Lossless filesystem entry type for workspace & task artifact trees.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceEntryKind {
+    #[default]
+    Regular,
+    Symlink {
+        target: String,
+    },
+    Directory,
+}
+
+/// FastCDC-chunked file/symlink/dir entry inside a CoW workspace or task artifact Merkle manifest.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceFileEntry {
     pub path: String,
@@ -59,6 +71,8 @@ pub struct WorkspaceFileEntry {
     pub mode: u32,
     pub digest: Digest,
     pub chunks: Vec<Digest>,
+    #[serde(default)]
+    pub kind: WorkspaceEntryKind,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -66,6 +80,70 @@ pub struct WorkspaceManifest {
     pub manifest_digest: Digest,
     pub files: Vec<WorkspaceFileEntry>,
     pub total_bytes: u64,
+}
+
+/// Declared output contract for a task attempt (unified-compute §7 & §10).
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NamedOutputSpec {
+    pub name: String,
+    /// Relative path (file or directory subtree) inside the task workspace.
+    pub path: String,
+    #[serde(default = "default_required_true")]
+    pub required: bool,
+}
+
+fn default_required_true() -> bool {
+    true
+}
+
+/// Immutable input binding attaching an accepted producer artifact into a consumer workspace.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputBinding {
+    pub name: String,
+    pub artifact_digest: Digest,
+    /// Relative mount destination inside the consumer workspace.
+    pub mount_path: String,
+    pub producer_run_id: String,
+    pub producer_task_id: String,
+    pub producer_attempt_id: String,
+}
+
+/// Tenant- and run-scoped authorization scope for an immutable task artifact.
+/// Mere knowledge of an `artifact_digest` never grants read/pull permission.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactAcl {
+    pub tenant_id: TenantId,
+    pub run_id: String,
+    /// Explicit consumer task IDs allowed to read this artifact (`["*"]` = any task in the same tenant+run).
+    #[serde(default)]
+    pub authorized_consumers: Vec<String>,
+}
+
+impl ArtifactAcl {
+    pub fn permits(&self, tenant_id: TenantId, run_id: &str, consumer_task_id: &str) -> bool {
+        if self.tenant_id != tenant_id || self.run_id != run_id {
+            return false;
+        }
+        self.authorized_consumers.is_empty()
+            || self
+                .authorized_consumers
+                .iter()
+                .any(|c| c == "*" || c == consumer_task_id)
+    }
+}
+
+/// Immutable, content-addressed task output manifest published only after full capture & verification.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactManifest {
+    pub artifact_digest: Digest,
+    pub name: String,
+    pub acl: ArtifactAcl,
+    pub producer_task_id: String,
+    pub producer_attempt_id: String,
+    pub producer_node: NodeId,
+    pub files: Vec<WorkspaceFileEntry>,
+    pub total_bytes: u64,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]

@@ -73,7 +73,7 @@ pub fn build_quinn_server_config(
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     transport.max_idle_timeout(Some(
-        std::time::Duration::from_secs(10)
+        std::time::Duration::from_secs(30)
             .try_into()
             .expect("valid idle timeout"),
     ));
@@ -106,7 +106,7 @@ pub fn build_quinn_client_config(
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
     transport.max_idle_timeout(Some(
-        std::time::Duration::from_secs(10)
+        std::time::Duration::from_secs(30)
             .try_into()
             .expect("valid idle timeout"),
     ));

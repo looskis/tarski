@@ -1,19 +1,33 @@
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 
-use tarski_proto::{ChatMessage, InferRequest, InferTier, PriorityClass, TenantId};
+use tarski_proto::{ChatMessage, InferReply, InferRequest, InferTier, PriorityClass, TenantId};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::debug;
 
+use crate::cascade::{CascadeConfig, CascadeTelemetry, run_uncertainty_cascade};
 use crate::manager::InferenceManager;
+
+/// Optional cluster-wide inference router plugged in by `tarskid` so a single OpenAI gateway
+/// endpoint transparently routes requests across all nodes in the mTLS mesh (`RemoteInfer`).
+pub trait ClusterInferRouter: Send + Sync + 'static {
+    fn route_infer<'a>(
+        &'a self,
+        req: &'a InferRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferReply, String>> + Send + 'a>>;
+}
 
 /// Lightweight, zero-dependency OpenAI-compatible HTTP/1.1 gateway served directly by `tarskid`.
 ///
 /// Endpoints:
 /// - `GET  /healthz`
 /// - `GET  /v1/models`
-/// - `POST /v1/chat/completions` (honors `X-Tarski-Tenant`, `X-Tarski-Tier`, `X-Tarski-Priority`)
+/// - `POST /v1/chat/completions` (honors `X-Tarski-Tenant`, `X-Tarski-Tier`, `X-Tarski-Priority`,
+///   and supports both JSON and `"stream": true` SSE responses)
 pub struct OpenAiGateway {
     local_addr: SocketAddr,
     task: tokio::task::JoinHandle<()>,
@@ -23,6 +37,15 @@ impl OpenAiGateway {
     pub async fn start(
         bind_addr: SocketAddr,
         infer: InferenceManager,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> std::io::Result<Self> {
+        Self::start_with_router(bind_addr, infer, None, shutdown_rx).await
+    }
+
+    pub async fn start_with_router(
+        bind_addr: SocketAddr,
+        infer: InferenceManager,
+        router: Option<Arc<dyn ClusterInferRouter>>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
@@ -40,8 +63,9 @@ impl OpenAiGateway {
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break; };
                         let mgr = infer.clone();
+                        let rtr = router.clone();
                         conns.spawn(async move {
-                            if let Err(e) = handle_http_conn(stream, mgr).await {
+                            if let Err(e) = handle_http_conn(stream, mgr, rtr).await {
                                 debug!("http gateway conn ended: {e}");
                             }
                         });
@@ -83,9 +107,35 @@ async fn write_http_json<W: AsyncWriteExt + Unpin>(
     w.flush().await
 }
 
+async fn write_http_sse<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    events: &[String],
+) -> std::io::Result<()> {
+    let mut body = String::new();
+    for ev in events {
+        body.push_str("data: ");
+        body.push_str(ev);
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    );
+    w.write_all(resp.as_bytes()).await?;
+    w.flush().await
+}
+
 async fn handle_http_conn(
     stream: tokio::net::TcpStream,
     infer: InferenceManager,
+    router: Option<Arc<dyn ClusterInferRouter>>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
@@ -104,6 +154,7 @@ async fn handle_http_conn(
     let mut tenant_hdr: Option<String> = None;
     let mut tier_hdr: Option<String> = None;
     let mut prio_hdr: Option<String> = None;
+    let mut cascade_hdr = false;
 
     loop {
         let mut line = String::new();
@@ -119,6 +170,12 @@ async fn handle_http_conn(
                 "x-tarski-tenant" => tenant_hdr = Some(v_trim.to_string()),
                 "x-tarski-tier" => tier_hdr = Some(v_trim.to_string()),
                 "x-tarski-priority" => prio_hdr = Some(v_trim.to_string()),
+                "x-tarski-cascade" => {
+                    cascade_hdr = matches!(
+                        v_trim.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    );
+                }
                 _ => {}
             }
         }
@@ -207,20 +264,88 @@ async fn handle_http_conn(
                 _ => PriorityClass::P1ForegroundAgent,
             };
 
+            let want_stream = parsed["stream"].as_bool().unwrap_or(false);
+            let want_cascade = cascade_hdr
+                || parsed["tarski_cascade"].as_bool().unwrap_or(false)
+                || model_hint.as_deref() == Some("tarski-cascade");
             let req = InferRequest {
                 tenant_id,
                 job_id: None,
                 tier,
                 priority,
-                model_hint,
+                model_hint: if model_hint.as_deref() == Some("tarski-cascade") {
+                    None
+                } else {
+                    model_hint
+                },
                 messages,
                 max_tokens,
                 temperature_tenths: parsed["temperature"]
                     .as_f64()
                     .map(|t| (t * 10.0).round() as u32),
             };
-            match infer.infer(&req).await {
-                Ok(reply) => {
+            let result: Result<(InferReply, Option<CascadeTelemetry>), String> = if want_cascade {
+                let mut cfg = CascadeConfig::default();
+                if let Some(h) = parsed["tarski_max_entropy_bits"].as_f64() {
+                    cfg.max_mean_entropy_bits = h;
+                }
+                if let Some(t) = parsed["tarski_max_confident_tokens"].as_u64() {
+                    cfg.max_confident_tokens = t as u32;
+                }
+                run_uncertainty_cascade(&infer, &req, &cfg)
+                    .await
+                    .map(|o| (o.reply, Some(o.telemetry)))
+                    .map_err(|e| e.to_string())
+            } else {
+                match &router {
+                    Some(r) => r.route_infer(&req).await.map(|rep| (rep, None)),
+                    None => infer
+                        .infer(&req)
+                        .await
+                        .map(|rep| (rep, None))
+                        .map_err(|e| e.to_string()),
+                }
+            };
+            match result {
+                Ok((reply, cascade_meta)) if want_stream => {
+                    let id = format!("chatcmpl-tarski-{}", reply.pool_id);
+                    let chunk1 = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "model": reply.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": reply.content },
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    })
+                    .to_string();
+                    let chunk2 = serde_json::json!({
+                        "id": format!("chatcmpl-tarski-{}", reply.pool_id),
+                        "object": "chat.completion.chunk",
+                        "model": reply.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": reply.prompt_tokens,
+                            "completion_tokens": reply.completion_tokens,
+                            "total_tokens": reply.prompt_tokens + reply.completion_tokens
+                        },
+                        "tarski": {
+                            "pool_id": reply.pool_id,
+                            "elapsed_ms": reply.elapsed_ms,
+                            "tok_per_sec": reply.tok_per_sec,
+                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation,
+                            "cascade": cascade_meta
+                        }
+                    })
+                    .to_string();
+                    write_http_sse(&mut stream, &[chunk1, chunk2]).await
+                }
+                Ok((reply, cascade_meta)) => {
                     let oai = serde_json::json!({
                         "id": format!("chatcmpl-tarski-{}", reply.pool_id),
                         "object": "chat.completion",
@@ -239,14 +364,15 @@ async fn handle_http_conn(
                             "pool_id": reply.pool_id,
                             "elapsed_ms": reply.elapsed_ms,
                             "tok_per_sec": reply.tok_per_sec,
-                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation
+                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation,
+                            "cascade": cascade_meta
                         }
                     })
                     .to_string();
                     write_http_json(&mut stream, 200, "OK", &oai).await
                 }
                 Err(e) => {
-                    let err = serde_json::json!({ "error": e.to_string() }).to_string();
+                    let err = serde_json::json!({ "error": e }).to_string();
                     write_http_json(&mut stream, 503, "Service Unavailable", &err).await
                 }
             }
@@ -272,7 +398,7 @@ mod tests {
         let erase_count = Arc::new(AtomicUsize::new(0));
         let erase_c = erase_count.clone();
         let mock_task = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let Ok((mut s, _)) = mock_listener.accept().await else {
                     break;
                 };
@@ -324,6 +450,19 @@ mod tests {
         .unwrap();
         assert_eq!(st1, 200);
         assert!(body1.contains("\"content\":\"42\""));
+
+        // Tenant A SSE streaming request.
+        let (st_sse, body_sse) = post_json(
+            &base,
+            "/v1/chat/completions",
+            r#"{"model":"gemma4-mock","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_sse, 200);
+        assert!(body_sse.contains("data: "));
+        assert!(body_sse.contains("\"object\":\"chat.completion.chunk\""));
+        assert!(body_sse.contains("data: [DONE]"));
 
         // Tenant B request on same single slot -> MUST trigger KV erase!
         let reply_b = mgr

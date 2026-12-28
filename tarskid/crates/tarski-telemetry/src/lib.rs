@@ -3,7 +3,72 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
+use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tarski_proto::{NodeId, NodeTelemetry, StormState};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use tarski_proto::{NodeReadinessState, NodeReservationSummary, SandboxTier};
+
+static BOOT_ID: OnceLock<String> = OnceLock::new();
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stable per-daemon-incarnation boot identity (`<kernel_boot_id>:p<pid>-<start_ms>` on Linux,
+/// or `boot-<pid>-<start_ms>` elsewhere).
+///
+/// Changes on BOTH a kernel reboot and a `tarskid` daemon restart so peers immediately detect
+/// daemon restarts via `HeartbeatOutcome::RebootDetected`, accept the new `report_seq = 1`, and
+/// invalidate any in-memory scheduling promises from the prior daemon incarnation.
+pub fn local_boot_id() -> &'static str {
+    BOOT_ID
+        .get_or_init(|| {
+            let incarnation = format!("p{}-{}", std::process::id(), tarski_proto::now_unix_ms());
+            #[cfg(target_os = "linux")]
+            if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return format!("{trimmed}:{incarnation}");
+                }
+            }
+            format!("boot-{incarnation}")
+        })
+        .as_str()
+}
+
+pub fn next_report_seq() -> u64 {
+    REPORT_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub fn host_cpu_count() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+}
+
+/// Available filesystem space in MiB for `path` (used to advertise scratch headroom).
+pub fn available_scratch_mib(path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return 0;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+        if rc != 0 {
+            return 0;
+        }
+        let avail_bytes = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
+        (avail_bytes / (1024 * 1024)) as u64
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0
+    }
+}
 
 /// Compute the 4-state physics-aware storm backpressure state (RFC-0001 §6.3).
 pub fn compute_storm_state(
@@ -49,8 +114,12 @@ pub fn collect_local_telemetry(node_id: NodeId) -> NodeTelemetry {
         NodeTelemetry {
             node_id,
             ts_ms: tarski_proto::now_unix_ms(),
+            boot_id: local_boot_id().to_string(),
+            report_seq: next_report_seq(),
+            host_cpus: host_cpu_count(),
             mem_total_mib: 0,
             mem_avail_mib: 0,
+            scratch_avail_mib: available_scratch_mib(Path::new(".")),
             psi_mem_some_avg10: 0.0,
             psi_mem_full_avg10: 0.0,
             vram_limit_pct: None,
@@ -64,6 +133,11 @@ pub fn collect_local_telemetry(node_id: NodeId) -> NodeTelemetry {
             links: Vec::new(),
             storm_state: StormState::Green,
             daemon_rss_kib: current_rss_kib(),
+            readiness: NodeReadinessState::Ready,
+            reservations: NodeReservationSummary::default(),
+            guest_profiles: Vec::new(),
+            sandbox_tiers: vec![SandboxTier::TierA],
+            services: Vec::new(),
         }
     }
 }
@@ -141,6 +215,39 @@ pub fn parse_linux_meminfo(text: &str) -> (u64, u64) {
     (total_kib / 1024, avail_kib / 1024)
 }
 
+/// Parse `drm_aurora` `/sys/devices/platform/soc/580000000.gpu/gpu_memory` text into
+/// `(vram_budget_mib, derived_limit_pct)`.
+///
+/// Prefers `client_limit` (bytes), falling back to `limit` (bytes).
+pub fn parse_linux_aurora_gpu_memory(text: &str, mem_total_mib: u64) -> Option<(u64, Option<u8>)> {
+    let mut limit_bytes: Option<u64> = None;
+    let mut client_limit_bytes: Option<u64> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "client_limit" => client_limit_bytes = Some(val),
+            "limit" => limit_bytes = Some(val),
+            _ => {}
+        }
+    }
+    let bytes = client_limit_bytes.or(limit_bytes)?;
+    if bytes == 0 {
+        return None;
+    }
+    let mib = bytes / (1024 * 1024);
+    let pct = mib
+        .saturating_mul(100)
+        .checked_div(mem_total_mib)
+        .map(|p| p.min(100) as u8);
+    Some((mib, pct))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,8 +292,25 @@ mod tests {
         let mem = "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:   12288000 kB\n";
         assert_eq!(parse_linux_meminfo(mem), (16000, 12000));
 
+        let aurora_gpu = "limit 13706850304\nclient_limit 13217319936\nheld_limit 7832485888\n";
+        assert_eq!(
+            parse_linux_aurora_gpu_memory(aurora_gpu, 14939),
+            Some((12605, Some(84)))
+        );
+        assert_eq!(
+            parse_linux_aurora_gpu_memory("limit 10737418240\n", 16000),
+            Some((10240, Some(64)))
+        );
+
         let t = collect_local_telemetry(NodeId::from_bytes([0x01; 32]));
         assert!(t.mem_total_mib > 0, "expected real host mem_total_mib > 0");
         assert!(t.ts_ms > 0);
+        let pid_marker = format!("p{}-", std::process::id());
+        assert!(
+            t.boot_id.contains(&pid_marker),
+            "boot_id must include per-daemon incarnation marker '{pid_marker}': {}",
+            t.boot_id
+        );
+        assert_eq!(t.boot_id, local_boot_id());
     }
 }

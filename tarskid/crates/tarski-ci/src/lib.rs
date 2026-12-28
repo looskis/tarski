@@ -1,13 +1,20 @@
+pub mod continuous;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tarski_proto::{
-    ClusterId, JobId, NodeId, NodeScheduleSnapshot, PriorityClass, SandboxTier, SnapId, StormState,
-    WorkspaceId, WorkspaceSyncResult,
+    ClusterId, JobId, NamedOutputSpec, NodeId, NodeScheduleSnapshot, PriorityClass,
+    ResourceRequirements, SandboxTier, SnapId, StormState, WorkspaceId, WorkspaceSyncResult,
 };
 use tarski_sched::COST_EXEC_JOB;
 use thiserror::Error;
+
+pub use continuous::{
+    ActiveLeaseHandle, AttemptRecord, CommitOutcome, ContinuousRunEngine, DurableRunState,
+    ScheduledDispatch, TaskLifecycleState, TaskRecord,
+};
 
 #[derive(Debug, Error)]
 pub enum CiError {
@@ -49,13 +56,37 @@ fn default_isolate_forks() -> bool {
     true
 }
 
-/// Specification of a single CI job inside a pipeline DAG.
+/// Declared immutable input referencing an accepted named output from an upstream task.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeclaredInputRef {
+    pub name: String,
+    pub from_task: String,
+    pub artifact_name: String,
+    pub mount_path: String,
+}
+
+/// Retry policy distinguishing assertion failures from retryable infrastructure faults.
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryPolicy {
+    #[default]
+    Never,
+    InfrastructureOnly {
+        max_retries: u32,
+    },
+}
+
+/// Specification of a single CI job inside a pipeline DAG (backward compatible with v0 manifests).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CiJobSpec {
     pub id: String,
     pub cmd: Vec<String>,
     #[serde(default)]
     pub needs: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<DeclaredInputRef>,
+    #[serde(default)]
+    pub outputs: Vec<NamedOutputSpec>,
     #[serde(default)]
     pub node: Option<String>,
     #[serde(default = "default_mem_mib")]
@@ -68,6 +99,38 @@ pub struct CiJobSpec {
     pub sandbox: Option<SandboxTier>,
     #[serde(default = "default_dram_cost")]
     pub dram_cost: u32,
+    #[serde(default)]
+    pub guest_profile: Option<String>,
+    #[serde(default)]
+    pub resources: Option<ResourceRequirements>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
+    #[serde(default)]
+    pub estimated_duration_ms: Option<u64>,
+}
+
+impl CiJobSpec {
+    pub fn effective_resources(&self) -> ResourceRequirements {
+        match &self.resources {
+            Some(r) => {
+                let mut out = r.clone();
+                if out.guest_profile.is_none() {
+                    out.guest_profile = self.guest_profile.clone();
+                }
+                out
+            }
+            None => ResourceRequirements {
+                memory_mib: self.mem_mib,
+                dram_bw_cost: self.dram_cost,
+                guest_profile: self.guest_profile.clone(),
+                ..ResourceRequirements::default()
+            },
+        }
+    }
 }
 
 /// Top-level CI pipeline manifest loaded from JSON.
@@ -408,14 +471,29 @@ mod tests {
             node_id: NodeId::from_bytes([byte; 32]),
             node_name: name.into(),
             storm_state: storm,
+            readiness: tarski_proto::NodeReadinessState::Ready,
+            boot_id: format!("boot-{byte}"),
+            report_seq: 1,
+            telemetry_age_ms: Some(100),
+            host_cpus: 12,
+            reserved_vcpus: 0,
             dram_bw_used: dram_used,
             dram_bw_budget: 100,
             mem_avail_mib: mem_mib,
+            reserved_mem_mib: 0,
+            scratch_avail_mib: 40_000,
+            reserved_scratch_mib: 0,
             vram_budget_mib: 12_000,
             active_exec_jobs: 0,
             active_infer_pools: active_infer,
+            reserved_guest_slots: 0,
+            exclusive_host_held: false,
             schedulable: storm != StormState::Red,
             frozen_batch_cgroups: 0,
+            guest_profiles: Vec::new(),
+            sandbox_tiers: vec![SandboxTier::TierA],
+            services: Vec::new(),
+            exclusion_reason: None,
         }
     }
 
@@ -424,12 +502,20 @@ mod tests {
             id: id.into(),
             cmd: vec!["/bin/true".into()],
             needs: needs.iter().map(|s| (*s).into()).collect(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             node: None,
             mem_mib: 512,
             timeout_secs: 60,
             priority: None,
             sandbox: None,
             dram_cost: COST_EXEC_JOB,
+            guest_profile: None,
+            resources: None,
+            env: Vec::new(),
+            egress_allow: Vec::new(),
+            retry_policy: RetryPolicy::Never,
+            estimated_duration_ms: None,
         }
     }
 

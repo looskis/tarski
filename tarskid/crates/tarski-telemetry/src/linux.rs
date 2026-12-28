@@ -1,9 +1,15 @@
 use std::fs;
 use std::path::Path;
 
-use tarski_proto::{LinkKind, LinkTelemetry, NodeId, NodeTelemetry, now_unix_ms};
+use tarski_proto::{
+    LinkKind, LinkTelemetry, NodeId, NodeReadinessState, NodeReservationSummary, NodeTelemetry,
+    SandboxTier, now_unix_ms,
+};
 
-use crate::{compute_storm_state, current_rss_kib, parse_linux_meminfo, parse_linux_psi};
+use crate::{
+    available_scratch_mib, compute_storm_state, current_rss_kib, host_cpu_count, local_boot_id,
+    next_report_seq, parse_linux_aurora_gpu_memory, parse_linux_meminfo, parse_linux_psi,
+};
 
 fn read_u64(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
@@ -12,6 +18,11 @@ fn read_u64(path: &Path) -> Option<u64> {
 fn read_gpu_mem_limit_pct() -> Option<u8> {
     let p = Path::new("/sys/devices/platform/soc/580000000.gpu/gpu_mem_limit_pct");
     fs::read_to_string(p).ok()?.trim().parse::<u8>().ok()
+}
+
+fn read_aurora_gpu_memory(mem_total_mib: u64) -> Option<(u64, Option<u8>)> {
+    let text = fs::read_to_string("/sys/devices/platform/soc/580000000.gpu/gpu_memory").ok()?;
+    parse_linux_aurora_gpu_memory(&text, mem_total_mib)
 }
 
 fn read_load_1m() -> f32 {
@@ -155,10 +166,13 @@ pub fn collect(node_id: NodeId) -> NodeTelemetry {
     let (mem_total_mib, mem_avail_mib) = parse_linux_meminfo(&mem_text);
     let psi_text = fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
     let (psi_some, psi_full) = parse_linux_psi(&psi_text);
-    let vram_limit_pct = read_gpu_mem_limit_pct();
-    let vram_budget_mib = vram_limit_pct
-        .map(|pct| (mem_total_mib * pct as u64) / 100)
-        .unwrap_or((mem_total_mib * 50) / 100);
+    let (vram_budget_mib, vram_limit_pct) = if let Some(pct) = read_gpu_mem_limit_pct() {
+        ((mem_total_mib * pct as u64) / 100, Some(pct))
+    } else if let Some((mib, pct)) = read_aurora_gpu_memory(mem_total_mib) {
+        (mib, pct)
+    } else {
+        ((mem_total_mib * 50) / 100, None)
+    };
     let (temp_soc_c, temp_vrm_c, temp_nvme_c, fan_rpm) = read_thermals_and_fan();
     let max_temp = [temp_soc_c, temp_vrm_c]
         .into_iter()
@@ -176,8 +190,13 @@ pub fn collect(node_id: NodeId) -> NodeTelemetry {
     NodeTelemetry {
         node_id,
         ts_ms: now_unix_ms(),
+        boot_id: local_boot_id().to_string(),
+        report_seq: next_report_seq(),
+        host_cpus: host_cpu_count(),
         mem_total_mib,
         mem_avail_mib,
+        scratch_avail_mib: available_scratch_mib(Path::new("/var/lib/tarski"))
+            .max(available_scratch_mib(Path::new("/"))),
         psi_mem_some_avg10: psi_some,
         psi_mem_full_avg10: psi_full,
         vram_limit_pct,
@@ -191,5 +210,10 @@ pub fn collect(node_id: NodeId) -> NodeTelemetry {
         links: collect_links(),
         storm_state,
         daemon_rss_kib: current_rss_kib(),
+        readiness: NodeReadinessState::Ready,
+        reservations: NodeReservationSummary::default(),
+        guest_profiles: Vec::new(),
+        sandbox_tiers: vec![SandboxTier::TierA],
+        services: Vec::new(),
     }
 }

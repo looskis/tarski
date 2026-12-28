@@ -17,6 +17,7 @@ test:
 check: fmt-check clippy test
 	@test -z "$$(git ls-files '*.py')" || (echo "Error: Python files are not allowed" >&2; exit 1)
 	@for f in os/bin/* os/scripts/*.sh tarskid/scripts/*.sh; do bash -n "$$f"; done
+	@bash os/scripts/test-usb4-hotplug-tso.sh
 	@echo "All Tarski checks passed."
 
 build:
