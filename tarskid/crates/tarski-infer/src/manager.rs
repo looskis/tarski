@@ -12,6 +12,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{info, warn};
 
+use crate::cascade::TokenUncertainty;
 use crate::http_client::post_json;
 use crate::profile::build_llama_server_plan;
 use crate::slots::SlotTable;
@@ -177,6 +178,25 @@ impl InferenceManager {
     /// Route an inference request by capability tier + optional model hint, enforcing strict
     /// per-tenant KV slot erasure before sending prompts across tenant boundaries.
     pub async fn infer(&self, req: &InferRequest) -> Result<InferReply, InferError> {
+        let (reply, _) = self.infer_inner(req, None).await?;
+        Ok(reply)
+    }
+
+    /// Execute an inference request while also requesting `top_logprobs` from the backend so
+    /// [`crate::cascade::run_uncertainty_cascade`] can compute live token-level Shannon entropy.
+    pub async fn infer_with_logprobs(
+        &self,
+        req: &InferRequest,
+        top_logprobs: u8,
+    ) -> Result<(InferReply, TokenUncertainty), InferError> {
+        self.infer_inner(req, Some(top_logprobs.max(1))).await
+    }
+
+    async fn infer_inner(
+        &self,
+        req: &InferRequest,
+        top_logprobs: Option<u8>,
+    ) -> Result<(InferReply, TokenUncertainty), InferError> {
         let pool = self
             .select_pool(req.tier, req.model_hint.as_deref())
             .await?;
@@ -192,14 +212,20 @@ impl InferenceManager {
 
         let start = Instant::now();
         let res = self
-            .execute_on_pool(&pool, req, alloc.slot_id, alloc.requires_kv_erase)
+            .execute_on_pool(
+                &pool,
+                req,
+                alloc.slot_id,
+                alloc.requires_kv_erase,
+                top_logprobs,
+            )
             .await;
 
         pool.slots.lock().await.release(alloc.slot_id);
         pool.slot_notify.notify_one();
 
         match res {
-            Ok(mut reply) => {
+            Ok((mut reply, uncertainty)) => {
                 let elapsed = start.elapsed();
                 reply.elapsed_ms = elapsed.as_millis() as u64;
                 reply.tok_per_sec = if elapsed.as_secs_f64() > 0.0 && reply.completion_tokens > 0 {
@@ -210,7 +236,7 @@ impl InferenceManager {
                 reply.slot_erased_for_tenant_isolation = alloc.requires_kv_erase;
                 *pool.total_requests.lock().await += 1;
                 *pool.last_error.lock().await = None;
-                Ok(reply)
+                Ok((reply, uncertainty))
             }
             Err(e) => {
                 *pool.last_error.lock().await = Some(e.to_string());
@@ -249,7 +275,8 @@ impl InferenceManager {
         req: &InferRequest,
         slot_id: u32,
         requires_kv_erase: bool,
-    ) -> Result<InferReply, InferError> {
+        top_logprobs: Option<u8>,
+    ) -> Result<(InferReply, TokenUncertainty), InferError> {
         // Security invariant (RFC-0001 §6.1): explicitly erase KV slot on cross-tenant reuse.
         if requires_kv_erase {
             let erase_path = format!("/slots/{slot_id}?action=erase");
@@ -279,6 +306,10 @@ impl InferenceManager {
         if let Some(t) = req.temperature_tenths {
             payload["temperature"] = serde_json::json!((t as f64) / 10.0);
         }
+        if let Some(k) = top_logprobs {
+            payload["logprobs"] = serde_json::json!(true);
+            payload["top_logprobs"] = serde_json::json!(k);
+        }
 
         let body_str =
             serde_json::to_string(&payload).map_err(|e| InferError::Backend(e.to_string()))?;
@@ -303,17 +334,24 @@ impl InferenceManager {
             .to_string();
         let prompt_tokens = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as u32;
         let completion_tokens = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0) as u32;
-
-        Ok(InferReply {
-            pool_id: pool.spec.pool_id.clone(),
-            model,
-            content,
-            prompt_tokens,
+        let uncertainty = TokenUncertainty::from_openai_logprobs(
+            parsed["choices"][0]["logprobs"].get("content"),
             completion_tokens,
-            elapsed_ms: 0,
-            tok_per_sec: 0.0,
-            slot_erased_for_tenant_isolation: requires_kv_erase,
-        })
+        );
+
+        Ok((
+            InferReply {
+                pool_id: pool.spec.pool_id.clone(),
+                model,
+                content,
+                prompt_tokens,
+                completion_tokens,
+                elapsed_ms: 0,
+                tok_per_sec: 0.0,
+                slot_erased_for_tenant_isolation: requires_kv_erase,
+            },
+            uncertainty,
+        ))
     }
 }
 

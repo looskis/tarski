@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::debug;
 
+use crate::cascade::{CascadeConfig, CascadeTelemetry, run_uncertainty_cascade};
 use crate::manager::InferenceManager;
 
 /// Optional cluster-wide inference router plugged in by `tarskid` so a single OpenAI gateway
@@ -153,6 +154,7 @@ async fn handle_http_conn(
     let mut tenant_hdr: Option<String> = None;
     let mut tier_hdr: Option<String> = None;
     let mut prio_hdr: Option<String> = None;
+    let mut cascade_hdr = false;
 
     loop {
         let mut line = String::new();
@@ -168,6 +170,12 @@ async fn handle_http_conn(
                 "x-tarski-tenant" => tenant_hdr = Some(v_trim.to_string()),
                 "x-tarski-tier" => tier_hdr = Some(v_trim.to_string()),
                 "x-tarski-priority" => prio_hdr = Some(v_trim.to_string()),
+                "x-tarski-cascade" => {
+                    cascade_hdr = matches!(
+                        v_trim.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    );
+                }
                 _ => {}
             }
         }
@@ -257,24 +265,49 @@ async fn handle_http_conn(
             };
 
             let want_stream = parsed["stream"].as_bool().unwrap_or(false);
+            let want_cascade = cascade_hdr
+                || parsed["tarski_cascade"].as_bool().unwrap_or(false)
+                || model_hint.as_deref() == Some("tarski-cascade");
             let req = InferRequest {
                 tenant_id,
                 job_id: None,
                 tier,
                 priority,
-                model_hint,
+                model_hint: if model_hint.as_deref() == Some("tarski-cascade") {
+                    None
+                } else {
+                    model_hint
+                },
                 messages,
                 max_tokens,
                 temperature_tenths: parsed["temperature"]
                     .as_f64()
                     .map(|t| (t * 10.0).round() as u32),
             };
-            let result = match &router {
-                Some(r) => r.route_infer(&req).await,
-                None => infer.infer(&req).await.map_err(|e| e.to_string()),
+            let result: Result<(InferReply, Option<CascadeTelemetry>), String> = if want_cascade {
+                let mut cfg = CascadeConfig::default();
+                if let Some(h) = parsed["tarski_max_entropy_bits"].as_f64() {
+                    cfg.max_mean_entropy_bits = h;
+                }
+                if let Some(t) = parsed["tarski_max_confident_tokens"].as_u64() {
+                    cfg.max_confident_tokens = t as u32;
+                }
+                run_uncertainty_cascade(&infer, &req, &cfg)
+                    .await
+                    .map(|o| (o.reply, Some(o.telemetry)))
+                    .map_err(|e| e.to_string())
+            } else {
+                match &router {
+                    Some(r) => r.route_infer(&req).await.map(|rep| (rep, None)),
+                    None => infer
+                        .infer(&req)
+                        .await
+                        .map(|rep| (rep, None))
+                        .map_err(|e| e.to_string()),
+                }
             };
             match result {
-                Ok(reply) if want_stream => {
+                Ok((reply, cascade_meta)) if want_stream => {
                     let id = format!("chatcmpl-tarski-{}", reply.pool_id);
                     let chunk1 = serde_json::json!({
                         "id": id,
@@ -305,13 +338,14 @@ async fn handle_http_conn(
                             "pool_id": reply.pool_id,
                             "elapsed_ms": reply.elapsed_ms,
                             "tok_per_sec": reply.tok_per_sec,
-                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation
+                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation,
+                            "cascade": cascade_meta
                         }
                     })
                     .to_string();
                     write_http_sse(&mut stream, &[chunk1, chunk2]).await
                 }
-                Ok(reply) => {
+                Ok((reply, cascade_meta)) => {
                     let oai = serde_json::json!({
                         "id": format!("chatcmpl-tarski-{}", reply.pool_id),
                         "object": "chat.completion",
@@ -330,7 +364,8 @@ async fn handle_http_conn(
                             "pool_id": reply.pool_id,
                             "elapsed_ms": reply.elapsed_ms,
                             "tok_per_sec": reply.tok_per_sec,
-                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation
+                            "kv_slot_erased": reply.slot_erased_for_tenant_isolation,
+                            "cascade": cascade_meta
                         }
                     })
                     .to_string();
